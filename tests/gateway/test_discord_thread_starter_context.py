@@ -204,3 +204,55 @@ async def test_forum_post_threads_are_left_alone(adapter):
 
     assert event.reply_to_text is None
     parent.fetch_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_native_slash_first_turn_carries_the_post(adapter, monkeypatch):
+    """/skill etc. reach handle_message via _run_simple_slash, not _handle_message."""
+    parent = FakeTextChannel(starter=_starter())
+    thread = FakeThread(STARTER_ID, parent)
+    monkeypatch.setattr(adapter, "_check_slash_authorization", AsyncMock(return_value=True))
+    monkeypatch.setattr(adapter, "_defer_unless_expired", AsyncMock(return_value=False))
+    interaction = SimpleNamespace(
+        channel=thread, channel_id=STARTER_ID, guild_id=None, guild=None,
+        user=SimpleNamespace(id=42, name="pacy", display_name="pacy"),
+    )
+
+    await adapter._run_simple_slash(interaction, "/skill imozuru")
+
+    event = adapter.handle_message.await_args.args[0]
+    assert event.text == "/skill imozuru"
+    assert event.reply_to_message_id == str(STARTER_ID)
+    assert event.reply_to_text == STARTER_TEXT
+
+
+# Inbound dispatch sites that never need the starter: /thread creates a fresh thread with no
+# starter post. Anything else that hands an event to the gateway must attach it first.
+_NO_STARTER_DISPATCHERS = {"_dispatch_thread_session"}
+
+
+def test_every_inbound_dispatch_attaches_the_thread_starter():
+    """Class guard: a new entry point (button, slash proxy, recovery path) that calls
+    handle_message/_enqueue_text_event without _attach_thread_starter_reference would silently
+    drop the post again, as the native-slash path once did."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(discord_platform))
+    dispatchers = 0
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        called = {
+            n.func.attr for n in ast.walk(fn)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        }
+        if not called & {"handle_message", "_enqueue_text_event"}:
+            continue
+        dispatchers += 1
+        if fn.name in _NO_STARTER_DISPATCHERS:
+            continue
+        assert "_attach_thread_starter_reference" in called, (
+            f"{fn.name} dispatches an inbound event without _attach_thread_starter_reference"
+        )
+    assert dispatchers >= 3  # _handle_message, _run_simple_slash, _dispatch_thread_session

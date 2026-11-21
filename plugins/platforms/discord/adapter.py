@@ -4472,6 +4472,7 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             "Executing command anyway, skipping interaction followup.", command_text,
         )
         event = self._build_slash_event(interaction, command_text)
+        await self._attach_thread_starter_reference(event, interaction.channel)
         await self.handle_message(event)
         if not deferred_response:
             return
@@ -6071,6 +6072,19 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
                 return _Snowflake(int(_ref_mid))
         return None
 
+    async def _attach_thread_starter_reference(self, event: MessageEvent, channel: Any) -> None:
+        """First turn in a thread the user opened from an existing post ("Create Thread"):
+        slash commands can't reply and history backfill skips the starter, so hand the post
+        over exactly like a reply would — otherwise the agent can't tell which post it is about.
+        Every inbound entry (plain messages and native slash commands) must route through here.
+        An explicit reply wins; threads the bot already joined got the post on their first turn
+        (a slash turn does not join the thread, so the next plain message may carry it again)."""
+        if event.reply_to_message_id or not isinstance(channel, discord.Thread):
+            return
+        if str(getattr(channel, "id", "")) in self._threads:
+            return
+        event.reply_to_message_id, event.reply_to_text = await self._thread_starter_reference(channel)
+
     async def _thread_starter_reference(self, thread: Any) -> tuple[Optional[str], Optional[str]]:
         """``(starter_message_id, text)`` for a thread opened from a parent-channel message.
 
@@ -6304,14 +6318,6 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             reply_to_id = str(message.reference.message_id)
             if message.reference.resolved:
                 reply_to_text = getattr(message.reference.resolved, "content", None) or None
-        elif (
-            is_thread and thread_id and auto_threaded_channel is None
-            and thread_id not in self._threads
-        ):
-            # First turn in a thread the user opened from an existing post ("Create Thread"):
-            # slash commands can't reply, and history backfill skips the starter, so hand the
-            # post over exactly like a reply would — otherwise the agent can't tell which post.
-            reply_to_id, reply_to_text = await self._thread_starter_reference(message.channel)
         event = MessageEvent(
             text=event_text, message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.id), media_urls=media_urls, media_types=media_types,
@@ -6320,6 +6326,8 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
             channel_context=_channel_context,
         )
+        if auto_threaded_channel is None:
+            await self._attach_thread_starter_reference(event, message.channel)
         if (
             getattr(getattr(message, "author", None), "bot", False)
             and self._is_bot_tag_debounce_continuation(message)
