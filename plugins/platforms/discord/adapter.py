@@ -6071,6 +6071,33 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
                 return _Snowflake(int(_ref_mid))
         return None
 
+    async def _thread_starter_reference(self, thread: Any) -> tuple[Optional[str], Optional[str]]:
+        """``(starter_message_id, text)`` for a thread opened from a parent-channel message.
+
+        A message-started thread shares its id with the starter message, which lives in the
+        parent channel. Threads created without a message (``/thread``, auto-threads) 404 here,
+        and forum posts keep their starter inside the thread, so both yield ``(None, None)``."""
+        parent = getattr(thread, "parent", None)
+        thread_id = getattr(thread, "id", None)
+        if parent is None or thread_id is None or self._is_forum_parent(parent):
+            return None, None
+        starter = getattr(thread, "starter_message", None)
+        if starter is None:
+            fetch = getattr(parent, "fetch_message", None)
+            if fetch is None:
+                return None, None
+            try:
+                starter = await fetch(int(thread_id))
+            except Exception as exc:  # NotFound for message-less threads, Forbidden, HTTP errors
+                logger.debug("[%s] No starter message for thread %s: %s", self.name, thread_id, exc)
+                return None, None
+        if starter is None or str(getattr(starter, "id", "")) != str(thread_id):
+            return None, None
+        text = getattr(starter, "content", None) or None
+        if text is None:
+            return None, None
+        return str(thread_id), text
+
     async def _handle_message(
         self, message: DiscordMessage, role_authorized: bool = False, *, recovered: bool = False,
     ) -> bool:
@@ -6277,6 +6304,14 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
             reply_to_id = str(message.reference.message_id)
             if message.reference.resolved:
                 reply_to_text = getattr(message.reference.resolved, "content", None) or None
+        elif (
+            is_thread and thread_id and auto_threaded_channel is None
+            and thread_id not in self._threads
+        ):
+            # First turn in a thread the user opened from an existing post ("Create Thread"):
+            # slash commands can't reply, and history backfill skips the starter, so hand the
+            # post over exactly like a reply would — otherwise the agent can't tell which post.
+            reply_to_id, reply_to_text = await self._thread_starter_reference(message.channel)
         event = MessageEvent(
             text=event_text, message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.id), media_urls=media_urls, media_types=media_types,
