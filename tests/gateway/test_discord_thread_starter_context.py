@@ -152,7 +152,7 @@ async def test_first_turn_in_message_started_thread_carries_the_post(adapter):
 
     # The gateway turns it into the same pointer a native reply gets.
     from gateway.run_inbound import GatewayInboundMixin
-    text = GatewayInboundMixin._prepend_inbound_reply_context(event, None, event.text)
+    text = GatewayInboundMixin._prepend_inbound_reply_context(event, event.source, event.text)
     assert text.startswith(f'[Replying to: "{STARTER_TEXT}"]')
 
 
