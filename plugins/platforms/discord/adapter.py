@@ -659,14 +659,17 @@ class VoiceReceiver:
     """Captures voice audio from a Discord voice channel: hooks the VoiceClient socket, decrypts
     RTP (NaCl + DAVE E2EE), decodes Opus per user; a polling loop delivers utterances on silence."""
 
-    SILENCE_THRESHOLD = 1.5    # seconds of silence → end of utterance
+    SILENCE_THRESHOLD = 1.0    # seconds of silence → end of utterance (discord.voice_silence_threshold)
     MIN_SPEECH_DURATION = 0.5  # minimum seconds to process (skip noise)
     SAMPLE_RATE = 48000        # Discord native rate
     CHANNELS = 2               # Discord sends stereo
     REKEY_FAILURE_STREAK = 25  # consecutive NaCl failures → re-resolve creds
 
-    def __init__(self, voice_client, allowed_user_ids: set | None = None):
+    def __init__(self, voice_client, allowed_user_ids: set | None = None,
+                 silence_threshold: float | None = None):
         self._vc = voice_client
+        if silence_threshold is not None and silence_threshold > 0:
+            self.SILENCE_THRESHOLD = float(silence_threshold)
         self._allowed_user_ids = allowed_user_ids or set()
         self._running = False
 
@@ -3367,6 +3370,22 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.debug("Could not load discord.voice_fx config: %s", e)
         return defaults
 
+    def _load_voice_silence_threshold(self) -> float:
+        """``discord.voice_silence_threshold``: seconds of silence that end a spoken utterance."""
+        default = VoiceReceiver.SILENCE_THRESHOLD
+        try:
+            from hermes_cli.config import read_raw_config
+            raw = ((read_raw_config() or {}).get("discord") or {}).get("voice_silence_threshold")
+            if raw is None or raw == "":
+                return default
+            value = float(raw)
+            if math.isfinite(value) and 0.2 <= value <= 10.0:
+                return value
+            logger.warning("Ignoring discord.voice_silence_threshold=%r (expected 0.2-10 seconds)", raw)
+        except Exception as e:
+            logger.debug("Could not load discord.voice_silence_threshold config: %s", e)
+        return default
+
     def _load_discord_int_config(self, key: str, default: int, *, minimum: int = 0) -> int:
         """Read a non-secret integer from the top-level ``discord`` config."""
         try:
@@ -3725,7 +3744,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._reset_voice_timeout(guild_id)
             self._bind_voice_text_channel(guild_id, text_channel_id, source)
             try:
-                receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
+                receiver = VoiceReceiver(
+                    vc, allowed_user_ids=self._allowed_user_ids,
+                    silence_threshold=self._load_voice_silence_threshold(),
+                )
                 receiver.start()
                 self._voice_receivers[guild_id] = receiver
                 self._voice_listen_tasks[guild_id] = asyncio.ensure_future(

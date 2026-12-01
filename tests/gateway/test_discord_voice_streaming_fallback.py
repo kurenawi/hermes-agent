@@ -7,6 +7,7 @@ Covers the local port of PR #105299 on top of the edge (default) provider:
   other adapter keeps its whole-file TTS path;
 - ``SyncSentencePCMStreamer`` turns the sync provider's audio file into int16 mono PCM at its
   declared rate and cleans its temp files;
+- the Discord voice receiver ends an utterance after 1.0 s of silence (configurable);
 - the first PCM of a streamed reply logs one line a log-parsing tool depends on.
 """
 
@@ -18,6 +19,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 import wave
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -242,6 +244,65 @@ class TestSyncSentencePCMStreamer:
         with pytest.raises(RuntimeError, match="edge down"):
             list(SyncSentencePCMStreamer(dict(EDGE_CONFIG)).stream("こんにちは。"))
         assert os.listdir(scratch) == []
+
+
+# ---------------------------------------------------------------------------
+# (b) end-of-utterance silence: 1.0 s
+# ---------------------------------------------------------------------------
+
+def _receiver(**kwargs):
+    pytest.importorskip("discord")
+    from plugins.platforms.discord.adapter import VoiceReceiver
+
+    conn = SimpleNamespace(secret_key=b"\x00" * 32, dave_session=None, dave_protocol_version=0,
+                           dave_downgraded=False, dave_pending_transitions={}, ssrc=999, hook=None,
+                           ws=None, add_socket_listener=lambda cb: None, remove_socket_listener=lambda cb: None)
+    vc = SimpleNamespace(_connection=conn, channel=SimpleNamespace(members=[]), user=SimpleNamespace(id=1))
+    return VoiceReceiver(vc, **kwargs)
+
+
+def _buffer_speech(receiver, *, silent_for, ssrc=42, user_id=7, seconds=1.0):
+    receiver._ssrc_to_user[ssrc] = user_id
+    receiver._buffers[ssrc] = bytearray(b"\x01" * int(48000 * 2 * 2 * seconds))
+    receiver._last_packet_time[ssrc] = time.monotonic() - silent_for
+
+
+class TestVoiceSilenceThreshold:
+    def test_default_threshold_is_one_second(self):
+        receiver = _receiver()
+        from plugins.platforms.discord.adapter import VoiceReceiver
+        assert VoiceReceiver.SILENCE_THRESHOLD == 1.0
+        assert receiver.SILENCE_THRESHOLD == 1.0
+
+    def test_utterance_ends_after_one_second_of_silence(self):
+        receiver = _receiver()
+        _buffer_speech(receiver, silent_for=1.1)
+        done = receiver.check_silence()
+        assert [user for user, _pcm in done] == [7]
+
+    def test_utterance_still_open_before_one_second(self):
+        receiver = _receiver()
+        _buffer_speech(receiver, silent_for=0.8)
+        assert receiver.check_silence() == []
+
+    def test_threshold_override_applies_per_receiver(self):
+        receiver = _receiver(silence_threshold=2.0)
+        _buffer_speech(receiver, silent_for=1.5)
+        assert receiver.check_silence() == []
+        from plugins.platforms.discord.adapter import VoiceReceiver
+        assert VoiceReceiver.SILENCE_THRESHOLD == 1.0  # class default untouched
+
+    @pytest.mark.parametrize("raw, expected", [
+        (None, 1.0), ("", 1.0), (0.8, 0.8), ("1.2", 1.2), (0.05, 1.0), (99, 1.0), ("soon", 1.0),
+        (float("nan"), 1.0),
+    ])
+    def test_config_value_is_validated(self, monkeypatch, raw, expected):
+        pytest.importorskip("discord")
+        from plugins.platforms.discord.adapter import DiscordAdapter
+        cfg = {"discord": {} if raw is None else {"voice_silence_threshold": raw}}
+        monkeypatch.setattr("hermes_cli.config.read_raw_config", lambda: cfg)
+        adapter = object.__new__(DiscordAdapter)
+        assert adapter._load_voice_silence_threshold() == expected
 
 
 # ---------------------------------------------------------------------------
