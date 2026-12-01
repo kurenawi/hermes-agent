@@ -36,8 +36,12 @@ class StreamingTTSConsumer:
                  audio_format: Optional[AudioFormat] = None) -> None:
         from tools.tts_streaming import SentenceChunker, resolve_streaming_provider
         self._adapter, self._chat_id, self._loop, self._metadata = adapter, chat_id, loop, metadata
-        # Resolved once; None => inactive, gateway falls back to whole-file TTS.
-        self._streamer = resolve_streaming_provider(tts_config)
+        # Resolved once; None => inactive, gateway falls back to whole-file TTS. A provider with no
+        # chunked API (edge, the default) gets the per-sentence sync fallback, but only when this
+        # adapter can actually play a PCM stream for the chat (Discord voice); every other adapter
+        # keeps the whole-file path exactly as before.
+        self._streamer = resolve_streaming_provider(tts_config) or self._sync_sentence_fallback(
+            adapter, chat_id, tts_config)
         self._chunker = SentenceChunker.from_config(tts_config)
         # Provisional: refreshed from the streamer when the handle opens on the first PCM chunk,
         # since an OpenAI-compatible endpoint reports its real rate only in the response (#76466).
@@ -49,6 +53,24 @@ class StreamingTTSConsumer:
         self._completed = self._partial = self._aborted = False
         self._finished = self._dropped = self._suppress_whole_file = False
         self._lock, self._strip_markdown = threading.Lock(), None  # stripper lazily imported
+
+    @staticmethod
+    def _sync_sentence_fallback(adapter: Any, chat_id: str, tts_config: dict[str, Any]) -> Any:
+        """Per-sentence ``text_to_speech_tool`` streamer when the adapter plays PCM streams, else None."""
+        from tools.tts_streaming import SyncSentencePCMStreamer
+        probe = AudioFormat(sample_rate=SyncSentencePCMStreamer.sample_rate,
+                            channels=SyncSentencePCMStreamer.channels,
+                            sample_width=SyncSentencePCMStreamer.sample_width)
+        try:
+            # ``is True``: a bare Mock/truthy object must not opt an adapter in.
+            supported = adapter.supports_streaming_tts(chat_id, probe) is True
+        except Exception as exc:
+            logger.debug("supports_streaming_tts probe failed: %s", exc)
+            return None
+        if not supported:
+            return None
+        logger.debug("streaming TTS: per-sentence sync fallback for %s", getattr(adapter, "name", "?"))
+        return SyncSentencePCMStreamer(tts_config)
 
     def _streamer_format(self) -> AudioFormat:
         return AudioFormat(**{f: int(getattr(self._streamer, f, getattr(AudioFormat, f)))

@@ -11,8 +11,13 @@ Plugin ``TTSProvider``s join by declaring ``streams_pcm`` + ``stream_sample_rate
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
+import os
 import re
+import subprocess
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -63,8 +68,10 @@ def take_speech_interrupted() -> bool:
     at, _interrupted_at = _interrupted_at, None
     return at is not None and time.monotonic() - at < _INTERRUPT_TTL_S
 
-# Sentence boundary: after .!? followed by whitespace, or a blank line.
-SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s|\n)|(?:\n\n)")
+# Sentence boundary: after .!? followed by whitespace, after a full-width 。！？ (CJK text puts no
+# space after them; a closing bracket stays with its sentence), or a blank line. The CJK
+# alternative consumes the terminator so a too-short head never re-matches at the same index.
+SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s|\n)|[。！？]+[」』）)]*|(?:\n\n)")
 # Reasoning tags come from the one canonical list (agent.think_scrubber), matched case-insensitively,
 # so feed() and flush() strip/cut exactly the tags every other reasoning-hiding surface does.
 _THINK_NAMES = "|".join(re.escape(name) for name in THINK_TAG_NAMES)
@@ -554,3 +561,74 @@ class XAIStreamer(StreamingTTSProvider):
                         envelope.get("message") or envelope.get("error") or envelope
                     )
                     raise RuntimeError(f"xAI streaming TTS error: {detail}")
+
+
+class SyncSentencePCMStreamer(StreamingTTSProvider):
+    """Per-sentence PCM for providers with no chunked API (edge, the default, piper, ...).
+
+    Each ``stream(sentence)`` call synthesises the sentence through the proven sync
+    ``text_to_speech_tool`` path (the user's configured provider and voice, never a swap), decodes
+    the file with ffmpeg to int16 mono PCM at :attr:`sample_rate` and yields it in ~200 ms chunks.
+    Deliberately NOT registered: ``resolve_streaming_provider`` still answers ``None`` for these
+    providers (the CLI keeps its own ``_SyncSentencePipeline``). The gateway's streaming consumer
+    opts in only when the delivery adapter can play a PCM stream for the chat (Discord voice).
+    """
+
+    sample_rate = 24000
+    channels = 1
+    sample_width = 2
+    _CHUNK_BYTES = 24000 * 2 // 5  # 200 ms of 24 kHz mono int16
+    _DECODE_TIMEOUT_S = 60.0
+
+    def __init__(self, tts_config: dict, section: Optional[dict] = None):
+        super().__init__(tts_config, section if section is not None else {})
+
+    @staticmethod
+    def available() -> bool:
+        return True
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        from tools import tts_tool  # resolved per call so test patches on tts_tool apply
+        fd, requested = tempfile.mkstemp(prefix="hermes-tts-sentence-", suffix=".mp3")
+        os.close(fd)
+        artifacts = {requested}
+        try:
+            raw = tts_tool.text_to_speech_tool(text=text, output_path=requested)
+            payload: Any = {}
+            with contextlib.suppress(ValueError, TypeError):
+                payload = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            if isinstance(payload, dict):
+                if payload.get("success") is False:
+                    raise RuntimeError(f"sync TTS failed: {payload.get('error') or 'unknown error'}")
+                reported = payload.get("file_paths") or ([payload["file_path"]] if payload.get("file_path") else [])
+                if isinstance(reported, list):
+                    artifacts.update(p for p in reported if isinstance(p, str))
+            from tools.tts_tool_speaker import _first_written_artifact  # same artifact rule as the CLI path
+            audio_path = _first_written_artifact(raw, requested)
+            if not (os.path.isfile(audio_path) and os.path.getsize(audio_path) > 0):
+                raise RuntimeError("sync TTS produced no audio file")
+            pcm = _decode_audio_to_pcm(audio_path, self.sample_rate, self.channels, self._DECODE_TIMEOUT_S)
+        finally:
+            for path in artifacts:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+        if len(pcm) > _STREAM_SENTENCE_BYTE_CAP:
+            logger.warning("sync sentence TTS exceeded %d bytes for one sentence; truncating", _STREAM_SENTENCE_BYTE_CAP)
+            pcm = pcm[:_STREAM_SENTENCE_BYTE_CAP]
+        pcm = pcm[: len(pcm) - (len(pcm) % (self.sample_width * self.channels))]
+        for start in range(0, len(pcm), self._CHUNK_BYTES):
+            yield pcm[start:start + self._CHUNK_BYTES]
+
+
+def _decode_audio_to_pcm(path: str, sample_rate: int, channels: int, timeout: float) -> bytes:
+    """Decode any audio file to raw s16le PCM at *sample_rate*/*channels* via ffmpeg."""
+    from tools.transcription_audio import _find_ffmpeg_binary
+    ffmpeg = os.getenv("FFMPEG_PATH", "").strip() or _find_ffmpeg_binary() or "ffmpeg"
+    proc = subprocess.run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
+         "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(int(sample_rate)), "-ac", str(int(channels)), "pipe:1"],
+        capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or b"").decode("utf-8", "replace").strip()[:200]
+        raise RuntimeError(f"ffmpeg decode failed (rc={proc.returncode}): {detail}")
+    return proc.stdout or b""

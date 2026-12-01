@@ -1,0 +1,315 @@
+"""Discord voice streaming for providers with no chunked API, and the voice-receiver cut-off.
+
+Covers the local port of PR #105299 on top of the edge (default) provider:
+
+- the gateway streaming consumer falls back to per-sentence ``text_to_speech_tool`` synthesis
+  only when the delivery adapter can play a PCM stream for the chat (Discord voice), so every
+  other adapter keeps its whole-file TTS path;
+- ``SyncSentencePCMStreamer`` turns the sync provider's audio file into int16 mono PCM at its
+  declared rate and cleans its temp files;
+- the first PCM of a streamed reply logs one line a log-parsing tool depends on.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import sys
+import wave
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from gateway.platforms.base import AudioFormat, StreamingTTSHandle
+from gateway.streaming_tts_consumer import StreamingTTSConsumer
+from tools import tts_streaming
+from tools.tts_streaming import SyncSentencePCMStreamer
+
+EDGE_CONFIG = {"provider": "edge", "edge": {"voice": "ja-JP-NanamiNeural"}, "streaming": {"min_len": 6}}
+
+
+class _Adapter:
+    """Minimal delivery adapter; ``supports`` is what ``supports_streaming_tts`` answers."""
+
+    name = "fake"
+
+    def __init__(self, supports):
+        self._supports = supports
+        self.probes: list[AudioFormat] = []
+        self.written: list[bytes] = []
+        self.finished = 0
+
+    def supports_streaming_tts(self, chat_id, audio_format):
+        self.probes.append(audio_format)
+        return self._supports
+
+    async def begin_streaming_tts(self, chat_id, audio_format, metadata=None):
+        return StreamingTTSHandle(chat_id=chat_id, audio_format=audio_format)
+
+    async def write_streaming_tts(self, handle, chunk):
+        self.written.append(chunk)
+
+    async def finish_streaming_tts(self, handle, *, interrupted=False):
+        self.finished += 1
+
+    async def abort_streaming_tts(self, handle, error=None):
+        handle.aborted = True
+
+
+def _consumer(adapter, monkeypatch, *, chunked=None):
+    monkeypatch.setattr(tts_streaming, "resolve_streaming_provider", lambda *a, **k: chunked)
+    loop = asyncio.new_event_loop()
+    try:
+        return StreamingTTSConsumer(adapter, "900", dict(EDGE_CONFIG), loop)
+    finally:
+        loop.close()
+
+
+def _write_wav(path, seconds=0.5, rate=22050):
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b"\x10\x00" * int(rate * seconds))
+
+
+def _fake_tts(written_paths):
+    """A ``text_to_speech_tool`` stand-in that writes a WAV beside the requested path (as an
+    opus/format rewrite would) and reports it in the JSON envelope."""
+    def tool(text, output_path=None, **_kwargs):
+        actual = os.path.splitext(output_path)[0] + ".wav"
+        _write_wav(actual)
+        written_paths.append(actual)
+        return json.dumps({"success": True, "file_path": actual, "file_paths": [actual]})
+    return tool
+
+
+# ---------------------------------------------------------------------------
+# (a) per-sentence fallback activates only when the adapter streams
+# ---------------------------------------------------------------------------
+
+
+class TestSyncSentenceFallbackGate:
+    def test_edge_on_a_streaming_adapter_gets_the_sentence_fallback(self, monkeypatch):
+        adapter = _Adapter(supports=True)
+        consumer = _consumer(adapter, monkeypatch)
+        assert consumer.active is True
+        assert isinstance(consumer._streamer, SyncSentencePCMStreamer)
+        # The provider is still the user's own: the streamer goes through text_to_speech_tool,
+        # which reads tts.provider itself, so the config is handed over untouched.
+        assert consumer._streamer.tts_config["provider"] == "edge"
+        assert consumer._audio_format == AudioFormat(sample_rate=24000, channels=1, sample_width=2)
+        assert adapter.probes == [AudioFormat(sample_rate=24000, channels=1, sample_width=2)]
+
+    @pytest.mark.parametrize("answer", [False, None, MagicMock(), "yes"])
+    def test_adapters_that_do_not_stream_keep_the_whole_file_path(self, monkeypatch, answer):
+        consumer = _consumer(_Adapter(supports=answer), monkeypatch)
+        assert consumer.active is False
+        assert consumer._streamer is None
+
+    def test_base_adapter_default_keeps_the_whole_file_path(self, monkeypatch):
+        from gateway.platforms.base import BasePlatformAdapter
+
+        adapter = SimpleNamespace(
+            name="telegram",
+            supports_streaming_tts=lambda chat_id, fmt: BasePlatformAdapter.supports_streaming_tts(
+                SimpleNamespace(), chat_id, fmt))
+        consumer = _consumer(adapter, monkeypatch)
+        assert consumer.active is False
+
+    def test_probe_failure_keeps_the_whole_file_path(self, monkeypatch):
+        def boom(chat_id, fmt):
+            raise RuntimeError("adapter torn down")
+        consumer = _consumer(SimpleNamespace(name="x", supports_streaming_tts=boom), monkeypatch)
+        assert consumer.active is False
+
+    def test_a_chunked_streamer_is_never_replaced(self, monkeypatch):
+        chunked = SimpleNamespace(sample_rate=16000, channels=1, sample_width=2, stream=lambda t: iter(()))
+        adapter = _Adapter(supports=True)
+        consumer = _consumer(adapter, monkeypatch, chunked=chunked)
+        assert consumer._streamer is chunked
+        assert adapter.probes == []  # resolved streamer wins without probing for the fallback
+
+    def test_resolver_still_reports_no_chunked_api_for_edge(self):
+        # The fallback is gateway-only: the CLI keeps its own sync pipeline for edge.
+        assert tts_streaming.resolve_streaming_provider(dict(EDGE_CONFIG)) is None
+
+    def test_sentences_reach_the_adapter_as_pcm(self, monkeypatch, tmp_path):
+        """End to end through the consumer: each sentence is synthesised separately, in order."""
+        scratch = _scratch_tempdir(monkeypatch, tmp_path)
+        written: list[str] = []
+        spoken: list[str] = []
+        fake = _fake_tts(written)
+
+        def tool(text, output_path=None, **kw):
+            spoken.append(text)
+            return fake(text, output_path=output_path, **kw)
+
+        monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", tool)
+        monkeypatch.setattr(tts_streaming, "_decode_audio_to_pcm",
+                            lambda path, rate, ch, timeout: b"\x01\x00" * rate)  # 1 s per sentence
+        adapter = _Adapter(supports=True)
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            monkeypatch.setattr(tts_streaming, "resolve_streaming_provider", lambda *a, **k: None)
+            consumer = StreamingTTSConsumer(adapter, "900", dict(EDGE_CONFIG), loop)
+            consumer.start()
+            consumer.on_delta("こんにちは。今日はいい天気だね。")
+            consumer.finish()
+            assert await consumer.wait_complete(timeout=5)
+            return consumer
+
+        consumer = asyncio.run(run())
+        assert spoken == ["こんにちは。", "今日はいい天気だね。"]
+        assert sum(len(c) for c in adapter.written) == 2 * 24000 * 2
+        assert consumer.suppress_whole_file is True and adapter.finished == 1
+        assert not any(os.path.exists(p) for p in written)
+        assert os.listdir(scratch) == []  # the requested placeholder is gone too
+
+
+def _scratch_tempdir(monkeypatch, tmp_path):
+    """Point ``tempfile`` at an empty dir so leftover temp audio is observable."""
+    import tempfile
+    scratch = tmp_path / "tts-scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    return scratch
+
+
+# ---------------------------------------------------------------------------
+# Japanese sentences are cut at 。！？ (no trailing space in CJK text)
+# ---------------------------------------------------------------------------
+
+
+class TestCJKSentenceCuts:
+    def _cut(self, *deltas, min_len=6):
+        chunker = tts_streaming.SentenceChunker(min_len=min_len)
+        out = []
+        for delta in deltas:
+            out += chunker.feed(delta)
+        return out, chunker.flush()
+
+    def test_full_width_terminators_end_a_sentence_mid_stream(self):
+        out, tail = self._cut("こんにちは。今日は", "いい天気だね！散歩", "に行く？")
+        assert out == ["こんにちは。", "今日はいい天気だね！", "散歩に行く？"]
+        assert tail == []
+
+    def test_closing_bracket_stays_with_its_sentence(self):
+        out, tail = self._cut("彼は「本当にそう思う？」と言った。続きは")
+        assert out == ["彼は「本当にそう思う？」"]
+        assert tail == ["と言った。続きは"]  # 5-char head < min_len: waits for the next sentence
+
+    def test_short_heads_merge_without_looping(self):
+        out, tail = self._cut("はい。うん。そうだね、わかった。")
+        assert out == ["はい。うん。", "そうだね、わかった。"]
+        assert tail == []
+
+    def test_ascii_rules_unchanged(self):
+        out, tail = self._cut("Version 1.5 is out. It works", min_len=5)
+        assert out == ["Version 1.5 is out. "]
+        assert tail == ["It works"]
+
+
+# ---------------------------------------------------------------------------
+# SyncSentencePCMStreamer: decode + cleanup
+# ---------------------------------------------------------------------------
+
+
+class TestSyncSentencePCMStreamer:
+    @pytest.mark.skipif(shutil.which("ffmpeg") is None and not os.getenv("FFMPEG_PATH"),
+                        reason="ffmpeg not installed")
+    def test_decodes_the_sync_artifact_to_24k_mono_int16(self, monkeypatch, tmp_path):
+        scratch = _scratch_tempdir(monkeypatch, tmp_path)
+        written: list[str] = []
+        monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", _fake_tts(written))
+        chunks = list(SyncSentencePCMStreamer(dict(EDGE_CONFIG)).stream("こんにちは。"))
+        pcm = b"".join(chunks)
+        # 0.5 s at 22.05 kHz resampled to 24 kHz mono int16 = ~24000 bytes.
+        assert abs(len(pcm) - 24000) <= 400
+        assert len(pcm) % 2 == 0
+        assert all(len(c) <= SyncSentencePCMStreamer._CHUNK_BYTES for c in chunks)
+        assert os.listdir(scratch) == []
+
+    def test_failed_synthesis_raises_and_cleans_up(self, monkeypatch, tmp_path):
+        scratch = _scratch_tempdir(monkeypatch, tmp_path)
+        monkeypatch.setattr("tools.tts_tool.text_to_speech_tool",
+                            lambda text, output_path=None, **kw: json.dumps({"success": False, "error": "edge down"}))
+        with pytest.raises(RuntimeError, match="edge down"):
+            list(SyncSentencePCMStreamer(dict(EDGE_CONFIG)).stream("こんにちは。"))
+        assert os.listdir(scratch) == []
+
+
+# ---------------------------------------------------------------------------
+# (c) first streamed PCM logs exactly one line per stream
+# ---------------------------------------------------------------------------
+
+FIRST_AUDIO = "Streaming TTS first audio in voice channel (guild=%d)"
+
+
+def _adapter_with_mixer(guild_id=111, chat_id="900"):
+    pytest.importorskip("numpy")  # mixer math needs it
+    pytest.importorskip("discord")
+    from gateway.config import Platform, PlatformConfig
+    from plugins.platforms.discord.adapter import DiscordAdapter
+
+    discord_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                               "plugins", "platforms", "discord")
+    if discord_dir not in sys.path:
+        sys.path.insert(0, discord_dir)
+    import voice_mixer as vm
+
+    config = PlatformConfig(enabled=True, extra={})
+    config.token = "fake-token"
+    adapter = object.__new__(DiscordAdapter)
+    adapter.platform = Platform.DISCORD
+    adapter.config = config
+    adapter._client = MagicMock()
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    adapter._voice_clients = {guild_id: vc}
+    adapter._voice_text_channels = {guild_id: int(chat_id)}
+    adapter._voice_mixers = {guild_id: vm.VoiceMixer()}
+    adapter._voice_fx_cfg = {"enabled": True, "speech_gain": 1.0, "lead_silence_ms": 0}
+    adapter._cancel_voice_timeout = MagicMock()
+    adapter._reset_voice_timeout = MagicMock()
+    return adapter, guild_id, chat_id
+
+
+class TestFirstAudioLog:
+    def _messages(self, caplog):
+        return [r.getMessage() for r in caplog.records if "Streaming TTS first audio" in r.getMessage()]
+
+    def test_logged_once_per_stream_with_the_exact_text(self, caplog):
+        adapter, gid, chat_id = _adapter_with_mixer()
+        pcm = b"\x00\x10" * 2400
+
+        async def run():
+            fmt = AudioFormat(sample_rate=24000, channels=1)
+            handle = await adapter.begin_streaming_tts(chat_id, fmt)
+            await adapter.write_streaming_tts(handle, pcm)
+            await adapter.write_streaming_tts(handle, pcm)
+            await adapter.finish_streaming_tts(handle)
+            second = await adapter.begin_streaming_tts(chat_id, fmt)
+            await adapter.write_streaming_tts(second, pcm)
+
+        with caplog.at_level(logging.INFO):
+            asyncio.run(run())
+        expected = f"[{adapter.name}] " + FIRST_AUDIO % gid
+        assert self._messages(caplog) == [expected, expected]  # one per stream, not per chunk
+        assert expected == f"[Discord] Streaming TTS first audio in voice channel (guild={gid})"
+
+    def test_not_logged_before_audio(self, caplog):
+        adapter, _gid, chat_id = _adapter_with_mixer()
+
+        async def run():
+            handle = await adapter.begin_streaming_tts(chat_id, AudioFormat())
+            await adapter.finish_streaming_tts(handle)
+
+        with caplog.at_level(logging.INFO):
+            asyncio.run(run())
+        assert self._messages(caplog) == []

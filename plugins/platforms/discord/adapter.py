@@ -3543,7 +3543,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # Streaming TTS (#60671) — play clauses as the LLM generates them.
     #
     # The gateway's StreamingTTSConsumer chunks the reply into clauses,
-    # synthesises each via a StreamingTTSProvider, and calls
+    # synthesises each via a StreamingTTSProvider (or, for providers with no
+    # chunked API such as edge, the per-sentence sync fallback), and calls
     # these methods to push PCM onto the voice channel while the model is
     # still writing.  We back the stream with the continuous VoiceMixer: one
     # StreamingMixerChild per turn, fed resampled PCM, ducking the ambient bed
@@ -3661,6 +3662,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # has audio — the duck coincides with speech, not the wait for it.
             speech_gain = float(self._voice_fx_cfg.get("speech_gain", 1.0))
             handle.child = mixer.play_stream(gain=speech_gain)
+            gid = handle.guild_id
+            logger.info("[%s] Streaming TTS first audio in voice channel (guild=%d)", self.name, gid)
             lead = self._lead_silence_bytes()
             if lead:
                 handle.child.feed(lead)
