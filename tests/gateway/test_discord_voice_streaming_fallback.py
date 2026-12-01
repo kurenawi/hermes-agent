@@ -21,8 +21,9 @@ import shutil
 import sys
 import time
 import wave
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -184,13 +185,13 @@ def _scratch_tempdir(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Japanese sentences are cut at 。！？ (no trailing space in CJK text)
+# Japanese sentences are cut at 。！？ (no trailing space in CJK text) — gateway consumer only
 # ---------------------------------------------------------------------------
 
 
 class TestCJKSentenceCuts:
     def _cut(self, *deltas, min_len=6):
-        chunker = tts_streaming.SentenceChunker(min_len=min_len)
+        chunker = tts_streaming.EagerCJKSentenceChunker(min_len=min_len)
         out = []
         for delta in deltas:
             out += chunker.feed(delta)
@@ -216,6 +217,17 @@ class TestCJKSentenceCuts:
         assert out == ["Version 1.5 is out. "]
         assert tail == ["It works"]
 
+    def test_shared_cutter_keeps_previous_boundary(self):
+        """CLI/TUI speaker and desktop speak-stream share SentenceChunker: its timing is unchanged."""
+        cutter = tts_streaming.SentenceChunker.from_config({"streaming": {"min_len": 6}})
+        assert cutter.feed("こんにちは。") == []
+        assert cutter.flush() == ["こんにちは。"]
+
+    def test_gateway_consumer_enqueues_the_first_japanese_sentence(self, monkeypatch):
+        consumer = _consumer(_Adapter(supports=True), monkeypatch)  # EDGE_CONFIG: min_len 6
+        consumer.on_delta("こんにちは。")
+        assert list(consumer._queue.queue) == ["こんにちは。"]
+
 
 # ---------------------------------------------------------------------------
 # SyncSentencePCMStreamer: decode + cleanup
@@ -235,6 +247,30 @@ class TestSyncSentencePCMStreamer:
         assert abs(len(pcm) - 24000) <= 400
         assert len(pcm) % 2 == 0
         assert all(len(c) <= SyncSentencePCMStreamer._CHUNK_BYTES for c in chunks)
+        assert os.listdir(scratch) == []
+
+    def test_all_tts_artifacts_play_in_order(self, monkeypatch, tmp_path):
+        """A long sentence split into ordered parts (file_paths) plays every part, then all are removed."""
+        scratch = _scratch_tempdir(monkeypatch, tmp_path)
+        parts: list[Path] = []
+
+        def fake_tts(*, text, output_path):
+            first = Path(output_path).with_suffix(".part01.mp3")
+            second = Path(output_path).with_suffix(".part02.mp3")
+            first.write_bytes(b"\x01\x00")
+            second.write_bytes(b"\x02\x00")
+            parts.extend([first, second])
+            return json.dumps({
+                "success": True,
+                "file_path": str(first),
+                "file_paths": [str(first), str(second)],
+            })
+
+        monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", fake_tts)
+        monkeypatch.setattr(tts_streaming, "_decode_audio_to_pcm", lambda path, *_: Path(path).read_bytes())
+        streamer = SyncSentencePCMStreamer({"provider": "edge"})
+        assert b"".join(streamer.stream("A long sentence.")) == b"\x01\x00\x02\x00"
+        assert not any(p.exists() for p in parts)
         assert os.listdir(scratch) == []
 
     def test_failed_synthesis_raises_and_cleans_up(self, monkeypatch, tmp_path):
@@ -374,3 +410,118 @@ class TestFirstAudioLog:
         with caplog.at_level(logging.INFO):
             asyncio.run(run())
         assert self._messages(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# Stream lifetime: cancelled turns, /voice leave, whole-file replies
+# ---------------------------------------------------------------------------
+
+
+class TestCancelledTurnAbortsStream:
+    def test_cancel_before_finalize_aborts_audible_consumer(self):
+        """/stop cancels the turn before finish(): the audible consumer must still be aborted."""
+        from gateway.run_turn import GatewayTurnMixin
+
+        consumer = SimpleNamespace(
+            done=False, suppress_whole_file=True, _finished=False,
+            finish=Mock(), abort=Mock(), wait_complete=AsyncMock(),
+        )
+        turn = SimpleNamespace(
+            session_key=None, stream_consumer_holder=[None],
+            streaming_tts_consumer_holder=[consumer],
+        )
+        runner = SimpleNamespace(
+            _draining=False,
+            _streaming_tts_should_abort_on_turn_end=(
+                GatewayTurnMixin._streaming_tts_should_abort_on_turn_end
+            ),
+        )
+        asyncio.run(GatewayTurnMixin._run_agent_cleanup_turn_tasks(
+            runner, turn, progress_task=None, log_task=None, interrupt_monitor=None,
+            _notify_task=None, tracking_task=Mock(), stream_task=None,
+        ))
+        consumer.abort.assert_called()
+
+    def test_finished_audible_consumer_is_still_detached(self):
+        from gateway.run_turn import GatewayTurnMixin
+
+        finished_audible = SimpleNamespace(done=False, suppress_whole_file=True, _finished=True)
+        finished_silent = SimpleNamespace(done=False, suppress_whole_file=False, _finished=True)
+        assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(finished_audible) is False
+        assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(finished_silent) is True
+
+
+def _review_adapter():
+    """Discord adapter with one live mixer-backed voice connection (guild 1 bound to chat 900)."""
+    pytest.importorskip("numpy")
+    pytest.importorskip("discord")
+    from gateway.config import Platform
+    from plugins.platforms.discord import adapter as discord_adapter
+    from plugins.platforms.discord.voice_mixer import VoiceMixer
+
+    adapter = object.__new__(discord_adapter.DiscordAdapter)
+    adapter.platform = Platform.DISCORD
+    adapter._client = None
+    adapter._voice_fx_cfg = {"speech_gain": 1.0, "lead_silence_ms": 0}
+    adapter._voice_mixers = {1: VoiceMixer()}
+    adapter._voice_clients = {
+        1: SimpleNamespace(
+            is_connected=lambda: True,
+            is_playing=lambda: True,
+            stop=adapter._voice_mixers[1].cleanup,
+            disconnect=AsyncMock(),
+        )
+    }
+    adapter._voice_text_channels = {1: 900}
+    adapter._voice_sources = {}
+    adapter._voice_locks = {}
+    adapter._voice_receivers = {}
+    adapter._voice_listen_tasks = {}
+    adapter._voice_timeout_tasks = {}
+    adapter._cancel_voice_timeout = Mock()
+    adapter._reset_voice_timeout = Mock()
+    adapter._playback_timeout_for_audio = AsyncMock(return_value=1.0)
+    return adapter, discord_adapter
+
+
+async def _start_reply(adapter):
+    handle = await adapter.begin_streaming_tts("900", AudioFormat())
+    handle.resampler = SimpleNamespace(feed=lambda pcm: pcm)
+    await adapter.write_streaming_tts(handle, b"\x01\x00" * 1920)
+    return handle
+
+
+class TestStreamReleasedOnLeaveAndWholeFile:
+    def test_leave_aborts_and_releases_stream(self):
+        adapter, _ = _review_adapter()
+
+        async def run():
+            handle = await _start_reply(adapter)
+            await adapter.leave_voice_channel(1)
+            return handle
+
+        handle = asyncio.run(run())
+        assert handle.aborted is True  # the consumer's stop condition
+        assert 1 not in adapter._voice_stream_handles
+
+    def test_whole_file_reply_does_not_mix_with_previous_stream(self):
+        adapter, discord_adapter = _review_adapter()
+        mixer = adapter._voice_mixers[1]
+        prior_finished: list[bool] = []
+
+        async def run():
+            old = await _start_reply(adapter)
+            await adapter.finish_streaming_tts(old)  # still draining its buffer
+
+            def play_speech(pcm, *, gain):
+                prior_finished.append(old.child.finished)
+                mixer.stop_speech()
+
+            with patch.object(mixer, "play_speech", side_effect=play_speech), \
+                 patch.object(discord_adapter, "_voice_mixer_module",
+                              return_value=SimpleNamespace(decode_to_pcm=lambda _: b"\x02\x00" * 1920)):
+                return await adapter.play_tts("900", "fake.mp3")
+
+        result = asyncio.run(run())
+        assert result.success is True
+        assert prior_finished == [True]

@@ -34,7 +34,7 @@ class StreamingTTSConsumer:
     def __init__(self, adapter: Any, chat_id: str, tts_config: dict[str, Any],
                  loop: asyncio.AbstractEventLoop, *, metadata: Optional[dict[str, Any]] = None,
                  audio_format: Optional[AudioFormat] = None) -> None:
-        from tools.tts_streaming import SentenceChunker, resolve_streaming_provider
+        from tools.tts_streaming import EagerCJKSentenceChunker, resolve_streaming_provider
         self._adapter, self._chat_id, self._loop, self._metadata = adapter, chat_id, loop, metadata
         # Resolved once; None => inactive, gateway falls back to whole-file TTS. A provider with no
         # chunked API (edge, the default) gets the per-sentence sync fallback, but only when this
@@ -42,7 +42,9 @@ class StreamingTTSConsumer:
         # keeps the whole-file path exactly as before.
         self._streamer = resolve_streaming_provider(tts_config) or self._sync_sentence_fallback(
             adapter, chat_id, tts_config)
-        self._chunker = SentenceChunker.from_config(tts_config)
+        # Gateway-only cutter: also ends a sentence at 。！？ so a short Japanese opener is spoken
+        # at once; the shared SentenceChunker (CLI/TUI/desktop) keeps its timing.
+        self._chunker = EagerCJKSentenceChunker.from_config(tts_config)
         # Provisional: refreshed from the streamer when the handle opens on the first PCM chunk,
         # since an OpenAI-compatible endpoint reports its real rate only in the response (#76466).
         self._audio_format = audio_format or AudioFormat() if self._streamer is None else self._streamer_format()

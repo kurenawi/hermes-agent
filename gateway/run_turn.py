@@ -1473,17 +1473,19 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     @staticmethod
     def _streaming_tts_should_abort_on_turn_end(stts: Any) -> bool:
-        """Abort a still-running consumer only when it never produced audio.
+        """Abort a still-running consumer unless it was finished and is already audible.
 
-        Audible streams must keep synthesising after the text send — aborting them
-        (the #60671 leak-hardening) clips Discord playback the moment the turn
-        ends. Silent streams still abort so whole-file TTS can fall back.
+        After ``finish()`` an audible stream must keep synthesising past the text send —
+        aborting it (the #60671 leak-hardening) clips Discord playback the moment the turn
+        ends. Silent streams still abort so whole-file TTS can fall back, and a consumer
+        that never got ``finish()`` (turn cancelled, e.g. ``/stop``) aborts even when
+        audible: no end-of-text sentinel will ever reach its queue, so it would poll forever.
         """
-        return bool(
-            stts is not None
-            and not getattr(stts, "done", True)
-            and not getattr(stts, "suppress_whole_file", False)
-        )
+        if stts is None or getattr(stts, "done", True):
+            return False
+        if not getattr(stts, "_finished", True):
+            return True
+        return not getattr(stts, "suppress_whole_file", False)
 
     async def _run_agent_finalize_streaming_tts(self, turn_ctx: TurnContext, adapter: Any) -> None:
         """Finalize the streaming-TTS consumer on the outer event-loop thread (covers early returns
@@ -1844,9 +1846,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             else:
                 await self._await_stream_task(stream_task)
 
-        # Abort only silent in-flight streaming TTS (never-audible → whole-file fallback).
-        # An audible stream is detached: finish() already ended the text feed, and remaining
-        # PCM must play out after the Discord message posts (PR #105299).
+        # Abort in-flight streaming TTS unless finish() already ended the text feed of an audible
+        # stream: that one is detached so remaining PCM plays out after the Discord message posts
+        # (PR #105299). Silent streams abort (whole-file fallback); unfinished ones (cancelled turn)
+        # abort even when audible, since nothing else will end their queue.
         _stts_finally = turn_ctx.streaming_tts_consumer_holder[0]
         if self._streaming_tts_should_abort_on_turn_end(_stts_finally):
             _stts_finally.abort("cleanup")
