@@ -334,6 +334,47 @@ class TestConsumerLifecycle:
         _run_test(run)
 
 
+    def test_post_audio_timeout_keeps_suppression_without_abort(self):
+        """After audible audio, a short wait_complete timeout must not abort.
+
+        Discord posts the text reply as soon as the LLM turn ends, while the
+        provider may still be synthesising remaining clauses. Aborting here clips the
+        in-progress mixer child. Suppression stays set so whole-file TTS does
+        not replay from the start; the consumer finishes in the background.
+        """
+        from gateway.run_turn import GatewayTurnMixin
+
+        async def run(loop):
+            adapter = FakeVoiceAdapter()
+            streamer = BlockingSecondChunkStreamer()
+            consumer = _make_consumer(adapter, "chat1", loop, streamer)
+
+            consumer.start()
+            consumer.on_delta("This is a sentence with a delayed tail. ")
+            consumer.finish()
+
+            await asyncio.wait_for(asyncio.to_thread(streamer.first_chunk_written.wait, 1.0), timeout=1.0)
+            await asyncio.sleep(0)
+            assert consumer.audible is True
+            assert consumer.suppress_whole_file is True
+            assert streamer.finished.is_set() is False
+
+            completed = await consumer.wait_complete(timeout=0.01)
+            assert completed is False
+            assert consumer.suppress_whole_file is True
+            assert adapter.written_chunks == [b"chunk-1-0"]
+
+            assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(consumer) is False
+            assert consumer._aborted is False
+            assert consumer.done is False
+            assert consumer.suppress_whole_file is True
+
+            streamer.allow_remaining_chunks.set()
+            await consumer.wait_complete(timeout=5.0)
+            assert consumer._aborted is False
+            assert consumer.completed is True
+
+        _run_test(run)
 
 
 class TestStreamerFormatAndLooping:
@@ -620,14 +661,16 @@ class TestAdapterFinishFailure:
 
 
 # ---------------------------------------------------------------------------
-# Post-audio timeout: clean abort, no later background completion (#60671)
+# Post-audio timeout: detach audible streams so remaining PCM plays out after the text send. Silent streams still abort (#60671 leak path).
 # ---------------------------------------------------------------------------
 
 
-class TestPostAudioTimeoutAbort:
-    """On finalisation timeout after audible audio, abort the consumer."""
+class TestPostAudioTimeoutDetach:
+    """On finalisation timeout after audible audio, detach — do not abort."""
 
-    def test_timeout_after_audible_aborts_and_preserves_suppression(self):
+    def test_timeout_after_audible_does_not_abort(self):
+        from gateway.run_turn import GatewayTurnMixin
+
         async def run(loop):
             adapter = FakeVoiceAdapter()
             streamer = BlockingSecondChunkStreamer()
@@ -644,20 +687,30 @@ class TestPostAudioTimeoutAbort:
             assert consumer.audible is True
             assert consumer.suppress_whole_file is True
 
-            # Timeout: the consumer should be aborted, not left running.
             completed = await consumer.wait_complete(timeout=0.01)
             assert completed is False
             assert consumer.suppress_whole_file is True
+            assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(consumer) is False
+            assert consumer._aborted is False
 
-            # Simulate the outer loop's abort-on-timeout behaviour.
-            consumer.abort("streaming TTS finalisation timeout")
-            await asyncio.sleep(0.05)
-
-            # The consumer must not complete later in the background.
-            assert consumer.completed is False
-            assert consumer._aborted is True
+            streamer.allow_remaining_chunks.set()
+            await consumer.wait_complete(timeout=5.0)
+            assert consumer.completed is True
+            assert consumer._aborted is False
 
         _run_test(run)
+
+    def test_silent_unfinished_consumer_is_aborted(self):
+        from types import SimpleNamespace
+        from gateway.run_turn import GatewayTurnMixin
+
+        silent = SimpleNamespace(done=False, suppress_whole_file=False)
+        audible = SimpleNamespace(done=False, suppress_whole_file=True)
+        finished = SimpleNamespace(done=True, suppress_whole_file=True)
+        assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(silent) is True
+        assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(audible) is False
+        assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(finished) is False
+        assert GatewayTurnMixin._streaming_tts_should_abort_on_turn_end(None) is False
 
 
 # ---------------------------------------------------------------------------
