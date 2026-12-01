@@ -70,10 +70,6 @@ def take_speech_interrupted() -> bool:
 
 # Sentence boundary: after .!? followed by whitespace, or a blank line.
 SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s|\n)|(?:\n\n)")
-# Gateway voice only (EagerCJKSentenceChunker): also cut right after a full-width 。！？ (CJK text
-# puts no space after them; a closing bracket stays with its sentence). The CJK alternative
-# consumes the terminator so a too-short head never re-matches at the same index.
-EAGER_CJK_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s|\n)|[。！？]+[」』）)]*|(?:\n\n)")
 # Reasoning tags come from the one canonical list (agent.think_scrubber), matched case-insensitively,
 # so feed() and flush() strip/cut exactly the tags every other reasoning-hiding surface does.
 _THINK_NAMES = "|".join(re.escape(name) for name in THINK_TAG_NAMES)
@@ -85,8 +81,6 @@ class SentenceChunker:
     """Incremental sentence cutter for LLM token deltas, shared by the speaker pipeline and the
     speak-stream WebSocket so every surface cuts speech identically. Strips ``<think>`` blocks (even
     split across deltas) and merges fragments shorter than *min_len* into the following sentence."""
-
-    _boundary_re: Optional[re.Pattern[str]] = None  # None => SENTENCE_BOUNDARY_RE
 
     def __init__(self, min_len: int = 20):
         self.min_len = min_len
@@ -109,8 +103,7 @@ class SentenceChunker:
             return []  # open think tag — the closing tag may arrive next delta
         out: list[str] = []
         start = 0  # skip boundaries that would leave the head too short
-        boundary_re = self._boundary_re or SENTENCE_BOUNDARY_RE
-        while m := boundary_re.search(self.buf, start):
+        while m := SENTENCE_BOUNDARY_RE.search(self.buf, start):
             head = self.buf[: m.end()]
             if len(head.strip()) < self.min_len:
                 start = m.end()
@@ -127,16 +120,6 @@ class SentenceChunker:
             tail = tail[: m.start()]  # unterminated reasoning block: never speak it
         tail = tail.strip()
         return [tail] if tail else []
-
-
-class EagerCJKSentenceChunker(SentenceChunker):
-    """:class:`SentenceChunker` that also cuts right after a full-width 。！？.
-
-    Used only by the gateway's ``StreamingTTSConsumer`` (Discord voice), where speaking the first
-    Japanese sentence as soon as it ends is the point. The CLI/TUI speaker and the desktop
-    speak-stream WebSocket keep the shared :class:`SentenceChunker` timing unchanged."""
-
-    _boundary_re = EAGER_CJK_SENTENCE_BOUNDARY_RE
 
 
 class StreamingTTSProvider(ABC):

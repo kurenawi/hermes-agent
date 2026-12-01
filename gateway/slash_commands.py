@@ -17,7 +17,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from agent.i18n import t
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
@@ -171,6 +171,18 @@ def _home_thread_from_source(source) -> Optional[str]:
     synthetic = (getattr(source, "platform", None) == Platform.SLACK and getattr(source, "message_id", None)
                  and str(thread_id) == str(source.message_id))
     return None if synthetic else str(thread_id)
+
+
+def _stop_voice_speech(runner: Any, source: Any) -> None:
+    """Cut a streamed reply still speaking in *source*'s voice channel (/stop). Its turn may have
+    ended already (text posted, slot released) while the audio plays on, so this goes to the
+    adapter directly. Best-effort: adapters without voice streaming are skipped."""
+    try:
+        adapter = runner._delivery_adapter_for(source)
+        if callable(getattr(type(adapter), "stop_streaming_speech", None)):
+            adapter.stop_streaming_speech(source.chat_id)
+    except Exception:
+        logger.debug("Failed to stop voice speech on /stop", exc_info=True)
 
 
 class GatewaySlashCommandsMixin(
@@ -439,6 +451,7 @@ class GatewaySlashCommandsMixin(
         session_entry = await self.async_session_store.get_or_create_session(source)
         session_key = session_entry.session_key
         await self._hm_stop_owner_turn(session_key)  # also between turns, before the next claim (N53)
+        _stop_voice_speech(self, source)  # busy or idle: a reply may still be speaking in voice
 
         async def _stop(key: str, invalidation_reason: str) -> None:
             await self._interrupt_and_clear_session(

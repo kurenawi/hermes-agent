@@ -19,7 +19,9 @@ import logging
 import os
 import shutil
 import sys
+import threading
 import time
+import unittest
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+import gateway.run  # /stop imports it lazily; load it at collection like the /stop tests
 from gateway.platforms.base import AudioFormat, StreamingTTSHandle
 from gateway.streaming_tts_consumer import StreamingTTSConsumer
 from tools import tts_streaming
@@ -185,13 +188,14 @@ def _scratch_tempdir(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Japanese sentences are cut at 。！？ (no trailing space in CJK text) — gateway consumer only
+# Every sentence is released as soon as it ends (。！？ need no trailing space) — gateway only
 # ---------------------------------------------------------------------------
 
 
 class TestCJKSentenceCuts:
-    def _cut(self, *deltas, min_len=6):
-        chunker = tts_streaming.EagerCJKSentenceChunker(min_len=min_len)
+    def _cut(self, *deltas):
+        from gateway.streaming_tts_consumer import VoiceSentenceChunker
+        chunker = VoiceSentenceChunker()
         out = []
         for delta in deltas:
             out += chunker.feed(delta)
@@ -204,18 +208,23 @@ class TestCJKSentenceCuts:
 
     def test_closing_bracket_stays_with_its_sentence(self):
         out, tail = self._cut("彼は「本当にそう思う？」と言った。続きは")
-        assert out == ["彼は「本当にそう思う？」"]
-        assert tail == ["と言った。続きは"]  # 5-char head < min_len: waits for the next sentence
+        assert out == ["彼は「本当にそう思う？」", "と言った。"]
+        assert tail == ["続きは"]
 
-    def test_short_heads_merge_without_looping(self):
+    def test_short_sentences_are_not_merged(self):
         out, tail = self._cut("はい。うん。そうだね、わかった。")
-        assert out == ["はい。うん。", "そうだね、わかった。"]
+        assert out == ["はい。", "うん。", "そうだね、わかった。"]
         assert tail == []
 
     def test_ascii_rules_unchanged(self):
-        out, tail = self._cut("Version 1.5 is out. It works", min_len=5)
+        out, tail = self._cut("Version 1.5 is out. It works")
         assert out == ["Version 1.5 is out. "]
         assert tail == ["It works"]
+
+    def test_think_blocks_are_still_stripped(self):
+        out, tail = self._cut("<think>考え中。", "まだ。</think>はい。")
+        assert out == ["はい。"]
+        assert tail == []
 
     def test_shared_cutter_keeps_previous_boundary(self):
         """CLI/TUI speaker and desktop speak-stream share SentenceChunker: its timing is unchanged."""
@@ -525,3 +534,163 @@ class TestStreamReleasedOnLeaveAndWholeFile:
         result = asyncio.run(run())
         assert result.success is True
         assert prior_finished == [True]
+
+
+# ---------------------------------------------------------------------------
+# Review round 2 (reviewer's repro, kept verbatim in its assertions): every sentence is spoken
+# on the voice path, streams are ordered by turn ticket, /stop cuts voice playback, and no
+# queued sentence is ever dropped.
+# ---------------------------------------------------------------------------
+
+_R2_PCM = b"\x01\x00" * 960
+
+
+def _r2_connect_fake_vc(adapter):
+    from plugins.platforms.discord.voice_mixer import VoiceMixer
+    mixer = VoiceMixer()
+    adapter._voice_mixers[1] = mixer
+    adapter._voice_clients[1] = SimpleNamespace(
+        is_connected=lambda: True,
+        is_playing=lambda: True,
+        stop=mixer.cleanup,
+        disconnect=AsyncMock(),
+    )
+    adapter._voice_text_channels[1] = 900
+    return mixer
+
+
+def _r2_make_adapter():
+    pytest.importorskip("numpy")
+    pytest.importorskip("discord")
+    from gateway.config import Platform
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    adapter = object.__new__(DiscordAdapter)
+    adapter.platform = Platform.DISCORD
+    adapter._client = None
+    adapter._voice_fx_cfg = {"speech_gain": 1.0, "lead_silence_ms": 0}
+    adapter._voice_mixers = {}
+    adapter._voice_clients = {}
+    adapter._voice_text_channels = {}
+    adapter._voice_sources = {}
+    adapter._voice_receivers = {}
+    adapter._voice_locks = {}
+    adapter._voice_listen_tasks = {}
+    adapter._voice_timeout_tasks = {}
+    adapter._cancel_voice_timeout = Mock()
+    adapter._reset_voice_timeout = Mock()
+    adapter._stop_typing_with_metadata = AsyncMock()
+    _r2_connect_fake_vc(adapter)
+    return adapter
+
+
+def _r2_make_consumer(adapter, min_len=6):
+    config = {"provider": "edge"}
+    if min_len is not None:
+        config["streaming"] = {"min_len": min_len}
+    with patch.object(tts_streaming, "resolve_streaming_provider", return_value=None):
+        return StreamingTTSConsumer(adapter, "900", config, asyncio.get_running_loop())
+
+
+def _r2_start(consumer, text):
+    task = consumer.start()
+    consumer.on_delta(text)
+    consumer.finish()
+    return task
+
+
+def _r2_slow_first_sentence(started, release):
+    loop = asyncio.get_running_loop()
+
+    def stream(_streamer, text):
+        if text.startswith("古い"):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(15):
+                raise TimeoutError("test did not release the first synthesis")
+        yield _R2_PCM
+
+    return patch.object(tts_streaming.SyncSentencePCMStreamer, "stream", stream)
+
+
+class TestReviewRound2(unittest.IsolatedAsyncioTestCase):
+    async def test_short_first_sentence(self):
+        adapter = _r2_make_adapter()
+        for min_len, text in [(None, "こんにちは。"), (6, "はい。")]:
+            with self.subTest(min_len=min_len):
+                consumer = _r2_make_consumer(adapter, min_len)
+                consumer.on_delta(text)
+                self.assertEqual(list(consumer._queue.queue), [text])
+
+    async def test_slow_older_reply_does_not_cut_newer_reply(self):
+        adapter = _r2_make_adapter()
+        started, release = asyncio.Event(), threading.Event()
+        with _r2_slow_first_sentence(started, release):
+            older_consumer = _r2_make_consumer(adapter)
+            older = _r2_start(older_consumer, "古い返事です。")
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                newer = _r2_start(_r2_make_consumer(adapter), "新しい返事です。")
+                await asyncio.wait_for(newer, 5)
+                current = adapter._voice_stream_handles[1]
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(older, return_exceptions=True), 5)
+        self.assertFalse(current.aborted)
+        # The refused older reply stays silent and must not come back via whole-file TTS.
+        self.assertTrue(older_consumer.superseded)
+        self.assertTrue(older_consumer.suppress_whole_file)
+
+    async def test_reply_from_old_connection_stays_out_of_rejoined_vc(self):
+        adapter = _r2_make_adapter()
+        started, release = asyncio.Event(), threading.Event()
+        with _r2_slow_first_sentence(started, release):
+            older_consumer = _r2_make_consumer(adapter)
+            older = _r2_start(older_consumer, "古い返事です。")
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                await adapter.leave_voice_channel(1)
+                new_mixer = _r2_connect_fake_vc(adapter)
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(older, return_exceptions=True), 5)
+        self.assertFalse(new_mixer.speech_active)
+        self.assertTrue(older_consumer.suppress_whole_file)
+
+    async def test_stop_cuts_audio_after_text_turn_releases_slot(self):
+        from gateway.config import Platform
+        from gateway.slash_commands import GatewaySlashCommandsMixin
+        adapter = _r2_make_adapter()
+        handle = await adapter.begin_streaming_tts("900", AudioFormat())
+        await adapter.write_streaming_tts(handle, _R2_PCM)
+        await adapter.finish_streaming_tts(handle)
+        source = SimpleNamespace(platform=Platform.DISCORD, chat_id="900")
+        event = SimpleNamespace(source=source, accept_interrupt=Mock())
+        entry = SimpleNamespace(session_key="s", session_id="sid")
+        runner = SimpleNamespace(
+            adapters={Platform.DISCORD: adapter},
+            async_session_store=SimpleNamespace(get_or_create_session=AsyncMock(return_value=entry)),
+            _running_agents={},
+            _hm_stop_owner_turn=AsyncMock(),
+            _delivery_adapter_for=Mock(return_value=adapter),
+            _same_chat_runs=Mock(return_value=[]),
+            _sibling_thread_run_keys=Mock(return_value=[]),
+            _chat_scoped_run_keys=Mock(return_value=[]),
+            _reply_metadata=Mock(return_value=None),
+        )
+        with patch("gateway.session_detached.chat_running_key", return_value="s"), \
+             patch("tools.async_delegation.interrupt_for_session", return_value=False):
+            await GatewaySlashCommandsMixin._handle_stop_command(runner, event)
+        self.assertTrue(handle.child.finished)
+
+    async def test_burst_preserves_all_sentences(self):
+        adapter = _r2_make_adapter()
+        spoken = []
+
+        def stream(_streamer, text):
+            spoken.append(text)
+            yield _R2_PCM
+
+        consumer = _r2_make_consumer(adapter)
+        text = "".join(f"文番号{i:03d}です。" for i in range(257))
+        with patch.object(tts_streaming.SyncSentencePCMStreamer, "stream", stream):
+            await asyncio.wait_for(_r2_start(consumer, text), 15)
+        self.assertEqual(len(spoken), 257)

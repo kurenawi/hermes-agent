@@ -13,15 +13,46 @@ import asyncio
 import contextlib
 import logging
 import queue
+import re
 import threading
 from typing import Any, Dict, Optional
 
 from gateway.platforms.base import AudioFormat, StreamingTTSHandle
+from tools.tts_streaming import _THINK_BLOCK_RE, _THINK_OPEN_RE, SentenceChunker
 
 logger = logging.getLogger("gateway.streaming_tts_consumer")
 
 _ABORT = object()
 _DONE = object()
+
+# Metadata key carrying the adapter's turn ticket into ``begin_streaming_tts`` (see
+# ``issue_streaming_tts_ticket`` on the Discord adapter).
+STREAMING_TTS_TICKET_KEY = "streaming_tts_ticket"
+
+# A sentence ends at ASCII .!? followed by whitespace (the shared rule), right after a full-width
+# 。！？ (CJK text puts no space after it; a closing bracket stays with its sentence), or at a
+# blank line.
+_VOICE_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s|[。！？]+[」』）)]*|\n\n")
+
+
+class VoiceSentenceChunker(SentenceChunker):
+    """Gateway-only cutter: every complete sentence is released the moment it ends.
+
+    Unlike the shared :class:`SentenceChunker` (CLI/TUI speaker, desktop speak-stream) it never
+    holds a short sentence back to merge it with the next one, so ``tts.streaming.min_len`` does
+    not apply here: 「はい。」 is spoken while the model is still writing the next sentence.
+    ``<think>`` stripping and ``flush()`` are the shared ones."""
+
+    def feed(self, delta: str) -> list[str]:
+        self.buf = _THINK_BLOCK_RE.sub("", self.buf + delta)
+        if _THINK_OPEN_RE.search(self.buf):
+            return []  # open think tag — the closing tag may arrive next delta
+        out: list[str] = []
+        while m := _VOICE_SENTENCE_END_RE.search(self.buf):
+            head, self.buf = self.buf[: m.end()], self.buf[m.end():]
+            if head.strip():
+                out.append(head)
+        return out
 
 
 class _HandleDeclined(Exception):
@@ -34,27 +65,57 @@ class StreamingTTSConsumer:
     def __init__(self, adapter: Any, chat_id: str, tts_config: dict[str, Any],
                  loop: asyncio.AbstractEventLoop, *, metadata: Optional[dict[str, Any]] = None,
                  audio_format: Optional[AudioFormat] = None) -> None:
-        from tools.tts_streaming import EagerCJKSentenceChunker, resolve_streaming_provider
-        self._adapter, self._chat_id, self._loop, self._metadata = adapter, chat_id, loop, metadata
+        from tools.tts_streaming import resolve_streaming_provider
+        self._adapter, self._chat_id, self._loop = adapter, chat_id, loop
+        # Turn ticket, taken now (turn start) so the adapter can order this reply against others
+        # and against a later /voice leave, whenever its first PCM arrives.
+        self._ticket = self._issue_ticket(adapter, chat_id)
+        self._metadata = metadata if self._ticket is None else {
+            **(metadata or {}), STREAMING_TTS_TICKET_KEY: self._ticket}
         # Resolved once; None => inactive, gateway falls back to whole-file TTS. A provider with no
         # chunked API (edge, the default) gets the per-sentence sync fallback, but only when this
         # adapter can actually play a PCM stream for the chat (Discord voice); every other adapter
         # keeps the whole-file path exactly as before.
         self._streamer = resolve_streaming_provider(tts_config) or self._sync_sentence_fallback(
             adapter, chat_id, tts_config)
-        # Gateway-only cutter: also ends a sentence at 。！？ so a short Japanese opener is spoken
-        # at once; the shared SentenceChunker (CLI/TUI/desktop) keeps its timing.
-        self._chunker = EagerCJKSentenceChunker.from_config(tts_config)
+        # Gateway-only cutter: every sentence is spoken as soon as it ends (no min_len merge);
+        # the shared SentenceChunker (CLI/TUI/desktop) keeps its timing.
+        self._chunker = VoiceSentenceChunker()
         # Provisional: refreshed from the streamer when the handle opens on the first PCM chunk,
         # since an OpenAI-compatible endpoint reports its real rate only in the response (#76466).
         self._audio_format = audio_format or AudioFormat() if self._streamer is None else self._streamer_format()
-        # Thread-safe queue of completed clauses plus the _DONE/_ABORT sentinels.
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=256)
+        # Thread-safe queue of completed clauses plus the _DONE/_ABORT sentinels. Unbounded: a
+        # clause is a short string, and dropping one when synthesis lags generation would silently
+        # lose a sentence once audio has started (whole-file TTS is suppressed by then).
+        self._queue: queue.Queue[Any] = queue.Queue()
         self._handle: Optional[StreamingTTSHandle] = None
         self._task: Optional[asyncio.Task] = None  # drain task, created once by start()
         self._completed = self._partial = self._aborted = False
-        self._finished = self._dropped = self._suppress_whole_file = False
+        self._finished = self._suppress_whole_file = self._superseded = False
         self._lock, self._strip_markdown = threading.Lock(), None  # stripper lazily imported
+
+    @staticmethod
+    def _issue_ticket(adapter: Any, chat_id: str) -> Any:
+        """The adapter's turn ticket, or None when it does not order streams (looked up on the
+        class so a bare Mock adapter never opts in)."""
+        if not callable(getattr(type(adapter), "issue_streaming_tts_ticket", None)):
+            return None
+        try:
+            return adapter.issue_streaming_tts_ticket(chat_id)
+        except Exception as exc:
+            logger.debug("issue_streaming_tts_ticket failed: %s", exc)
+            return None
+
+    def _ticket_stale(self) -> bool:
+        """True when the adapter says this turn's reply may no longer play: a newer reply already
+        began in the voice channel, or the bot left it after this turn started."""
+        if self._ticket is None:
+            return False
+        try:
+            return self._adapter.streaming_tts_ticket_stale(self._ticket) is True
+        except Exception as exc:
+            logger.debug("streaming_tts_ticket_stale failed: %s", exc)
+            return False
 
     @staticmethod
     def _sync_sentence_fallback(adapter: Any, chat_id: str, tts_config: dict[str, Any]) -> Any:
@@ -80,30 +141,26 @@ class StreamingTTSConsumer:
 
     active = property(lambda self: self._streamer is not None)  # usable streaming provider
     completed = property(lambda self: self._completed)  # streaming audio fully delivered
-    partial = property(lambda self: self._partial)  # some audio audible before a failure/drop
+    partial = property(lambda self: self._partial)  # some audio audible before a failure
     audible = property(lambda self: bool(self._handle and self._handle.audible))  # PCM written
-    dropped = property(lambda self: self._dropped)  # queue saturation dropped >= 1 clause
-    suppress_whole_file = property(lambda self: self._suppress_whole_file)  # skip whole-file TTS
     done = property(lambda self: self._task is not None and self._task.done())  # drain task ended
+    superseded = property(lambda self: self._superseded)  # begin refused: a newer turn / a leave
 
-    def _enqueue_clauses(self, clauses, full_msg: str, *, log_errors: bool) -> None:
-        try:
-            for clause in clauses:
-                self._queue.put_nowait(clause)
-        except queue.Full:
-            self._dropped = True
-            logger.debug(full_msg)
-        except Exception:
-            if log_errors:
-                logger.debug("streaming TTS on_delta error", exc_info=True)
+    @property
+    def suppress_whole_file(self) -> bool:
+        """Skip whole-file TTS: audio was audible, or this turn's reply is stale for the voice
+        channel (refused at begin, or overtaken since) and must not play there later either."""
+        return self._suppress_whole_file or self._superseded or self._ticket_stale()
 
     def on_delta(self, text: Optional[str]) -> None:
         """Receive text, or flush a ``None`` segment boundary without ending audio. Non-blocking."""
         if self._aborted or not self.active or self._finished:
             return
-        clauses = self._chunker.flush() if text is None else self._chunker.feed(text)
-        self._enqueue_clauses(clauses, "streaming TTS queue full, dropping clause",
-                              log_errors=True)
+        try:
+            for clause in self._chunker.flush() if text is None else self._chunker.feed(text):
+                self._queue.put_nowait(clause)
+        except Exception:
+            logger.debug("streaming TTS on_delta error", exc_info=True)
 
     def finish(self) -> None:
         """Signal end-of-text: flush the chunker tail, then enqueue ``_DONE`` after all flushed
@@ -113,24 +170,9 @@ class StreamingTTSConsumer:
         self._finished = True
         if self._aborted or not self.active:
             return
-        self._enqueue_clauses(self._chunker.flush(), "streaming TTS queue full while flushing tail",
-                              log_errors=False)
-        # The load-bearing _DONE sentinel must never be lost: evict clauses until it fits.
-        while not self._put_sentinel(_DONE, mark_dropped=True):
-            pass
-
-    def _put_sentinel(self, sentinel, *, mark_dropped: bool) -> bool:
-        """Try to enqueue a sentinel, evicting one queued item when the queue is full. Returns True
-        when the caller should stop retrying: enqueued, or (abort path) nothing left to evict."""
-        with contextlib.suppress(queue.Full):
-            self._queue.put_nowait(sentinel)
-            return True
-        try:
-            self._queue.get_nowait()
-        except queue.Empty:
-            return not mark_dropped
-        self._dropped = self._dropped or mark_dropped
-        return False
+        for clause in self._chunker.flush():
+            self._queue.put_nowait(clause)
+        self._queue.put_nowait(_DONE)
 
     def start(self) -> asyncio.Task:
         """Create (once) and return the async drain task on the gateway loop."""
@@ -139,11 +181,11 @@ class StreamingTTSConsumer:
         return self._task
 
     def _settle(self, *, failed: bool) -> None:
-        """Set outcome flags from what was audible: never report completion after a failure or a
-        dropped clause; keep suppression whenever audio was audible (no replay from the start)."""
-        audible, degraded = bool(self._handle and self._handle.audible), failed or self._dropped
-        self._completed = audible and not degraded
-        self._partial = self._partial or (audible and degraded)
+        """Set outcome flags from what was audible: never report completion after a failure; keep
+        suppression whenever audio was audible (no replay from the start)."""
+        audible = bool(self._handle and self._handle.audible)
+        self._completed = audible and not failed
+        self._partial = self._partial or (audible and failed)
         self._suppress_whole_file = audible
 
     async def _open_handle(self) -> bool:
@@ -180,7 +222,11 @@ class StreamingTTSConsumer:
                 try:
                     await self._synthesise_and_write(item)
                 except _HandleDeclined:
-                    return  # nothing audible yet: gateway falls back to whole-file TTS
+                    # Refused because a newer turn's reply already began or the bot left the VC
+                    # since this turn started: stop silently, whole-file stays suppressed. Any
+                    # other decline: nothing audible yet, the gateway falls back to whole-file TTS.
+                    self._superseded = self._ticket_stale()
+                    return
                 except Exception as exc:
                     logger.warning("streaming TTS clause failed: %s", exc)
                     self._settle(failed=True)
@@ -248,9 +294,7 @@ class StreamingTTSConsumer:
             if self._aborted:
                 return
             self._aborted = True
-        # The load-bearing _ABORT sentinel must reach the queue even when full: evict to make room.
-        if not any(self._put_sentinel(_ABORT, mark_dropped=False) for _ in range(3)):
-            logger.debug("streaming TTS _ABORT sentinel could not be enqueued")
+        self._queue.put_nowait(_ABORT)
         if self._handle is not None and not self._handle.aborted:
             with contextlib.suppress(Exception):
                 self._loop.call_soon_threadsafe(asyncio.create_task, self._safe_abort(reason))

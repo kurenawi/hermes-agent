@@ -3626,10 +3626,35 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         handles.pop(guild_id, None)
 
     def stop_streaming_speech(self, chat_id: str) -> None:
-        """Immediately stop any streaming reply playing for *chat_id* (barge-in)."""
+        """Immediately stop any streaming reply playing for *chat_id* (barge-in, /stop)."""
         guild_id = self._guild_bound_to_chat(chat_id)
         if guild_id is not None:
             self._supersede_stream_handle(guild_id, hard=True)
+
+    # Turn tickets order streaming replies. A turn's consumer takes one when the turn starts, but
+    # its handle opens only at the first PCM, so a slow first synthesis could otherwise open a
+    # handle after a newer reply began (cutting it) or after /voice leave (playing in a VC joined
+    # later). A ticket is (guild_id, seq); seq grows across all guilds.
+
+    def issue_streaming_tts_ticket(self, chat_id: str) -> Optional[tuple[int, int]]:
+        """Ticket for a turn starting now in *chat_id*'s voice guild, or None when not in voice."""
+        guild_id = self._voice_guild_for_chat(chat_id)
+        if guild_id is None:
+            return None
+        self._voice_stream_ticket_seq = getattr(self, "_voice_stream_ticket_seq", 0) + 1
+        return guild_id, self._voice_stream_ticket_seq
+
+    def streaming_tts_ticket_stale(self, ticket: Any) -> bool:
+        """True when a reply holding *ticket* may no longer play: a reply with a newer ticket
+        already began in its guild, or the bot left that guild's voice channel after the ticket
+        was issued."""
+        try:
+            guild_id, seq = ticket
+        except (TypeError, ValueError):
+            return False
+        left_at = getattr(self, "_voice_stream_left_at", {}).get(guild_id, 0)
+        newest = getattr(self, "_voice_stream_newest_ticket", {}).get(guild_id, 0)
+        return seq <= left_at or seq < newest
 
     async def begin_streaming_tts(
         self,
@@ -3640,6 +3665,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         guild_id = self._voice_guild_for_chat(chat_id)
         if guild_id is None:
             return None
+        from gateway.streaming_tts_consumer import STREAMING_TTS_TICKET_KEY
+        ticket = (metadata or {}).get(STREAMING_TTS_TICKET_KEY)
+        if ticket is not None:
+            # A stale turn (overtaken by a newer reply, or from before a leave) never opens a
+            # handle, so it can neither cut the newer reply nor play in a re-joined channel.
+            if ticket[0] != guild_id or self.streaming_tts_ticket_stale(ticket):
+                logger.info("[%s] Streaming TTS refused for a stale turn (guild=%d)", self.name, guild_id)
+                return None
+            newest = getattr(self, "_voice_stream_newest_ticket", None)
+            if newest is None:
+                newest = self._voice_stream_newest_ticket = {}
+            newest[guild_id] = ticket[1]
         try:
             from .voice_mixer import PcmResamplerTo48Stereo
         except ImportError:
@@ -3780,8 +3817,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
                     await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
             # Release this guild's streaming reply: flag the handle aborted so its consumer stops
-            # synthesising, and drop it (and its buffered PCM) before the mixer goes away.
+            # synthesising, and drop it (and its buffered PCM) before the mixer goes away. Every
+            # turn ticketed so far is now stale here, including one still awaiting its first PCM.
             self._supersede_stream_handle(guild_id, hard=True)
+            left_at = getattr(self, "_voice_stream_left_at", None)
+            if left_at is None:
+                left_at = self._voice_stream_left_at = {}
+            left_at[guild_id] = getattr(self, "_voice_stream_ticket_seq", 0)
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)

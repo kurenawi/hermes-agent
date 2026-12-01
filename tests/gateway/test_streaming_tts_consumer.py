@@ -123,14 +123,15 @@ def _make_consumer(adapter, chat_id, loop, streamer):
     )
     consumer._streamer = streamer  # type: ignore[assignment]
     consumer._chunker = SentenceChunker()
-    consumer._queue = queue.Queue(maxsize=256)
+    consumer._queue = queue.Queue()
     consumer._handle = None
     consumer._completed = False
     consumer._partial = False
     consumer._aborted = False
     consumer._finished = False
-    consumer._dropped = False
     consumer._suppress_whole_file = False
+    consumer._superseded = False
+    consumer._ticket = None
     consumer._task = None
     consumer._lock = threading.Lock()
     consumer._strip_markdown = None
@@ -395,15 +396,16 @@ class TestStreamerFormatAndLooping:
             tts_streaming.resolve_streaming_provider = original_resolve
             loop.close()
 
-    def test_chunker_min_len_comes_from_tts_streaming_config(self):
-        """The gateway consumer honours tts.streaming.min_len (#96927) instead of the class default."""
+    def test_chunker_releases_short_sentences_whatever_min_len_says(self):
+        """The gateway consumer speaks every sentence as it ends: tts.streaming.min_len (#96927)
+        still tunes the shared CLI/TUI/desktop cutter, but no longer holds a short voice sentence."""
         from tools import tts_streaming
         original_resolve = tts_streaming.resolve_streaming_provider
         tts_streaming.resolve_streaming_provider = lambda *_args, **_kwargs: None
         loop = asyncio.new_event_loop()
         try:
             consumer = StreamingTTSConsumer(FakeVoiceAdapter(), "chat1", {"streaming": {"min_len": 6}}, loop)
-            assert consumer._chunker.min_len == 6
+            assert consumer._chunker.feed("Hi. ") == ["Hi. "]
         finally:
             tts_streaming.resolve_streaming_provider = original_resolve
             loop.close()
@@ -533,15 +535,23 @@ class TestThinkBlockSuppression:
 
 
 class TestQueueBackpressure:
-    """on_delta does not block when the queue is full."""
+    """on_delta does not block while synthesis lags, and no clause is ever dropped: once audio has
+    started whole-file TTS is suppressed, so a dropped clause would be lost for good."""
 
-    def test_full_queue_drops_clause_not_blocks(self):
+    def test_backlog_neither_blocks_nor_drops_clauses(self):
         async def run(loop):
+            class RecordingStreamer(FakeStreamer):
+                def __init__(self, **kwargs):
+                    super().__init__(**kwargs)
+                    self.texts: list[str] = []
+
+                def stream(self, text):
+                    self.texts.append(text)
+                    yield from super().stream(text)
+
             adapter = FakeVoiceAdapter()
-            streamer = FakeStreamer(chunks_per_clause=1)
+            streamer = RecordingStreamer(chunks_per_clause=1)
             consumer = _make_consumer(adapter, "chat1", loop, streamer)
-            # Tiny queue to trigger backpressure.
-            consumer._queue = queue.Queue(maxsize=1)
             consumer._queue.put_nowait("prefilled")
 
             start = time.perf_counter()
@@ -551,11 +561,13 @@ class TestQueueBackpressure:
             assert elapsed < 0.05
 
             consumer.finish()
-            assert consumer.dropped is True
-            completed = await consumer.wait_complete(timeout=1.0)
-            assert completed is False
-            assert consumer.completed is False
-            assert consumer.suppress_whole_file is False
+            consumer.start()
+            completed = await consumer.wait_complete(timeout=10.0)
+            assert completed is True
+            spoken = " ".join(streamer.texts)
+            assert streamer.texts[0] == "prefilled"
+            assert all(f"Sentence number {i}." in spoken for i in range(50))
+            assert consumer.suppress_whole_file is True
 
         _run_test(run, timeout=15.0)
 
