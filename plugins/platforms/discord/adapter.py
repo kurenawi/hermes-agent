@@ -3334,10 +3334,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
         """Play auto-TTS audio: in the guild's VC if joined, else as a file attachment."""
+        from gateway.streaming_tts_consumer import STREAMING_TTS_TICKET_KEY
+        metadata = kwargs.get("metadata")
+        ticket = metadata.get(STREAMING_TTS_TICKET_KEY) if isinstance(metadata, dict) else None
+        if ticket is not None:
+            kwargs["metadata"] = {k: v for k, v in metadata.items() if k != STREAMING_TTS_TICKET_KEY}
         for gid, text_ch_id in self._voice_text_channels.items():
             if str(text_ch_id) == str(chat_id) and self.is_in_voice_channel(gid):
                 logger.info("[%s] Playing TTS in voice channel (guild=%d)", self.name, gid)
-                success = await self.play_in_voice_channel(gid, audio_path)
+                if ticket is None:
+                    # No turn ticket (the turn never streamed): order it from now, so a reply that
+                    # begins streaming while this file decodes is not cut by it.
+                    self._voice_stream_ticket_seq = getattr(self, "_voice_stream_ticket_seq", 0) + 1
+                    ticket = (gid, self._voice_stream_ticket_seq)
+                success = await self.play_in_voice_channel(gid, audio_path, ticket=ticket)
                 return SendResult(success=success)
         return await self.send_voice(chat_id=chat_id, audio_path=audio_path, **kwargs)
 
@@ -3841,9 +3851,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
 
-    async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
+    async def play_in_voice_channel(self, guild_id: int, audio_path: str, *, ticket: Any = None) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
-        when installed, else the legacy one-shot FFmpegPCMAudio path."""
+        when installed, else the legacy one-shot FFmpegPCMAudio path. With a turn *ticket* the
+        file is skipped once it is stale (a newer reply began streaming, or the bot left)."""
         vc = self._voice_clients.get(guild_id)
         if not vc or not vc.is_connected():
             return False
@@ -3857,6 +3868,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 decode_to_pcm = _voice_mixer_module().decode_to_pcm
                 pcm = await asyncio.to_thread(decode_to_pcm, audio_path)
                 if pcm:
+                    # Checked after the decode await, right before cutting the current stream: an
+                    # older turn's file must not cut a reply that a newer turn began meanwhile.
+                    if ticket is not None and (ticket[0] != guild_id or self.streaming_tts_ticket_stale(ticket)):
+                        logger.info("[%s] Whole-file TTS skipped for a stale turn (guild=%d)", self.name, guild_id)
+                        return False
                     # A previous streaming reply may still be draining: stop it first, exactly as
                     # a new streaming reply would, so the two never mix.
                     self._supersede_stream_handle(guild_id, hard=True)

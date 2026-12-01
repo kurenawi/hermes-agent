@@ -1513,6 +1513,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _mark_turn = getattr(adapter, "_mark_streaming_tts_completed_turn", None)
             if callable(_mark_turn):
                 _mark_turn(turn_ctx.session_key, turn_ctx.run_generation)
+        elif adapter is not None and _stts.ticket is not None:
+            # Whole-file TTS will play this turn's reply: hand it the turn ticket so the adapter
+            # can still refuse it if a newer reply begins in the voice channel meanwhile.
+            _record_ticket = getattr(adapter, "_record_streaming_tts_turn_ticket", None)
+            if callable(_record_ticket):
+                _record_ticket(turn_ctx.session_key, turn_ctx.run_generation, _stts.ticket)
 
     async def _run_agent_drain_pending(
         self, result: Any, adapter: Any, source: SessionSource, session_key: Optional[str]

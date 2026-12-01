@@ -29,14 +29,18 @@ _DONE = object()
 # ``issue_streaming_tts_ticket`` on the Discord adapter).
 STREAMING_TTS_TICKET_KEY = "streaming_tts_ticket"
 
-# A sentence ends at ASCII .!? followed by whitespace (the shared rule), right after a full-width
-# 。！？ (CJK text puts no space after it; a closing bracket stays with its sentence), or at a
-# blank line.
-_VOICE_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s|[。！？]+[」』）)]*|\n\n")
+# A sentence ends at ASCII .!? followed by whitespace (the shared rule), after a full-width 。！？
+# run (CJK text puts no space after it), or at a blank line. The run takes every following
+# terminator and closing bracket/quote, and is only cut once a character that cannot extend it
+# has arrived: the model may send 「え！ and ？」 as separate deltas, and that is one sentence.
+_VOICE_CLOSERS = "」』）)】〕〉》”’"
+_VOICE_SENTENCE_END_RE = re.compile(
+    rf"(?<=[.!?])\s|[。！？][。！？.!?]*[{_VOICE_CLOSERS}]*(?=[^。！？.!?{_VOICE_CLOSERS}])|\n\n")
 
 
 class VoiceSentenceChunker(SentenceChunker):
-    """Gateway-only cutter: every complete sentence is released the moment it ends.
+    """Gateway-only cutter: every complete sentence is released as soon as the next character
+    shows its terminator run is over (or on ``flush()`` at end of text).
 
     Unlike the shared :class:`SentenceChunker` (CLI/TUI speaker, desktop speak-stream) it never
     holds a short sentence back to merge it with the next one, so ``tts.streaming.min_len`` does
@@ -145,6 +149,7 @@ class StreamingTTSConsumer:
     audible = property(lambda self: bool(self._handle and self._handle.audible))  # PCM written
     done = property(lambda self: self._task is not None and self._task.done())  # drain task ended
     superseded = property(lambda self: self._superseded)  # begin refused: a newer turn / a leave
+    ticket = property(lambda self: self._ticket)  # the adapter's turn ticket, or None
 
     @property
     def suppress_whole_file(self) -> bool:

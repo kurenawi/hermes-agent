@@ -1194,7 +1194,10 @@ class GatewayBusySessionMixin:
         event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         # Hard-kill: a soft interrupt can't reach a truly hung executor thread.
         from gateway.run import _INTERRUPT_REASON_STOP
+        from gateway.slash_commands import _stop_voice_speech
         await _busy_accepted()
+        # The previous turn's reply may still be speaking in voice while this one runs.
+        _stop_voice_speech(self, source)
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command",
         )

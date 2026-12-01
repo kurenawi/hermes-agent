@@ -1379,7 +1379,7 @@ class TestVoiceTTSPlayback:
         adapter._voice_text_channels[111] = 123
 
         played = []
-        async def fake_play(gid, path):
+        async def fake_play(gid, path, **_kw):  # ticket= orders it by turn
             played.append((gid, path))
             return True
         adapter.play_in_voice_channel = fake_play

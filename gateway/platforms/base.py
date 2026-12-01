@@ -3051,6 +3051,16 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if turn_key is not None:
             _lazy_attr(self, "_streaming_tts_completed_turns", set).add(turn_key)
 
+    def _record_streaming_tts_turn_ticket(self, session_key: str | None, turn_marker: Any, ticket: Any) -> None:
+        """Keep the turn ticket of a streamed turn that falls back to whole-file TTS."""
+        turn_key = self._streaming_tts_turn_key(session_key, turn_marker)
+        if turn_key is not None:
+            _lazy_attr(self, "_streaming_tts_turn_tickets", dict)[turn_key] = ticket
+
+    def _pop_streaming_tts_turn_ticket(self, session_key: str | None, turn_marker: Any = None, *, event: Any = None) -> Any:
+        turn_key = self._streaming_tts_turn_key(session_key, turn_marker, event=event)
+        return getattr(self, "_streaming_tts_turn_tickets", {}).pop(turn_key, None) if turn_key else None
+
     def _streaming_tts_turn_completed(self, session_key: str | None, turn_marker: Any = None, *, event: Any = None) -> bool:
         return streaming_tts_should_skip_whole_file(
             getattr(self, "_streaming_tts_completed_turns", set()), session_key, turn_marker, event=event)
@@ -4352,6 +4362,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
             response = await self._message_handler(event)
             generation = getattr(interrupt_event, "_hermes_run_generation", None)
+            # Ticket of this turn's streamed reply when it fell back to whole-file TTS (voice
+            # adapters order the whole-file playback by it).
+            _tts_ticket = self._pop_streaming_tts_turn_ticket(session_key, generation, event=event)
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
             with self._media_delivery_scope(event.source):
@@ -4377,12 +4390,16 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 if self._wants_auto_tts(
                         event, session_key, interrupt_event, text_content, media_files):
                     _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content, event.source)
+                _tts_metadata = _final_thread_metadata
+                if _tts_ticket is not None:
+                    from gateway.streaming_tts_consumer import STREAMING_TTS_TICKET_KEY
+                    _tts_metadata = {**(_final_thread_metadata or {}), STREAMING_TTS_TICKET_KEY: _tts_ticket}
                 # TTS plays before text; generated files are removed afterwards.
                 _tts_caption_delivered = False
                 for _tts_index, _tts_path in enumerate(_tts_paths):
                     try:
                         _tts_caption_delivered |= await self._play_tts_file(
-                            event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
+                            event, text_content, _tts_path, _tts_index == 0, _tts_metadata,
                             _record_delivery)
                     finally:
                         with contextlib.suppress(OSError):

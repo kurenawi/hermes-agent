@@ -203,8 +203,8 @@ class TestCJKSentenceCuts:
 
     def test_full_width_terminators_end_a_sentence_mid_stream(self):
         out, tail = self._cut("こんにちは。今日は", "いい天気だね！散歩", "に行く？")
-        assert out == ["こんにちは。", "今日はいい天気だね！", "散歩に行く？"]
-        assert tail == []
+        assert out == ["こんにちは。", "今日はいい天気だね！"]
+        assert tail == ["散歩に行く？"]  # its terminator run may still grow: it ends on flush
 
     def test_closing_bracket_stays_with_its_sentence(self):
         out, tail = self._cut("彼は「本当にそう思う？」と言った。続きは")
@@ -213,8 +213,8 @@ class TestCJKSentenceCuts:
 
     def test_short_sentences_are_not_merged(self):
         out, tail = self._cut("はい。うん。そうだね、わかった。")
-        assert out == ["はい。", "うん。", "そうだね、わかった。"]
-        assert tail == []
+        assert out == ["はい。", "うん。"]
+        assert tail == ["そうだね、わかった。"]
 
     def test_ascii_rules_unchanged(self):
         out, tail = self._cut("Version 1.5 is out. It works")
@@ -223,8 +223,8 @@ class TestCJKSentenceCuts:
 
     def test_think_blocks_are_still_stripped(self):
         out, tail = self._cut("<think>考え中。", "まだ。</think>はい。")
-        assert out == ["はい。"]
-        assert tail == []
+        assert out == []
+        assert tail == ["はい。"]
 
     def test_shared_cutter_keeps_previous_boundary(self):
         """CLI/TUI speaker and desktop speak-stream share SentenceChunker: its timing is unchanged."""
@@ -235,6 +235,8 @@ class TestCJKSentenceCuts:
     def test_gateway_consumer_enqueues_the_first_japanese_sentence(self, monkeypatch):
         consumer = _consumer(_Adapter(supports=True), monkeypatch)  # EDGE_CONFIG: min_len 6
         consumer.on_delta("こんにちは。")
+        assert list(consumer._queue.queue) == []  # 。 may still be followed by ！ or 」
+        consumer.on_delta("今日は")
         assert list(consumer._queue.queue) == ["こんにちは。"]
 
 
@@ -618,6 +620,7 @@ class TestReviewRound2(unittest.IsolatedAsyncioTestCase):
             with self.subTest(min_len=min_len):
                 consumer = _r2_make_consumer(adapter, min_len)
                 consumer.on_delta(text)
+                consumer.on_delta("次")  # a sentence is cut once its terminator run is over (F7)
                 self.assertEqual(list(consumer._queue.queue), [text])
 
     async def test_slow_older_reply_does_not_cut_newer_reply(self):
@@ -694,3 +697,183 @@ class TestReviewRound2(unittest.IsolatedAsyncioTestCase):
         with patch.object(tts_streaming.SyncSentencePCMStreamer, "stream", stream):
             await asyncio.wait_for(_r2_start(consumer, text), 15)
         self.assertEqual(len(spoken), 257)
+
+
+# ---------------------------------------------------------------------------
+# Review round 3 (reviewer's repro, kept verbatim in its assertions): a terminator run split
+# across deltas stays one sentence, an older turn's whole-file reply never cuts a stream a newer
+# turn began, and /stop while the next turn is busy still cuts the previous reply's audio.
+# ---------------------------------------------------------------------------
+
+
+def _r3_make_adapter():
+    pytest.importorskip("numpy")
+    pytest.importorskip("discord")
+    from gateway.config import Platform
+    from plugins.platforms.discord import adapter as discord_adapter
+    from plugins.platforms.discord.voice_mixer import VoiceMixer
+    adapter = object.__new__(discord_adapter.DiscordAdapter)
+    adapter.platform = Platform.DISCORD
+    adapter._voice_clients = {1: SimpleNamespace(is_connected=lambda: True)}
+    adapter._voice_text_channels = {1: 900}
+    adapter._voice_mixers = {1: VoiceMixer()}
+    adapter._voice_fx_cfg = {"speech_gain": 1.0, "lead_silence_ms": 0}
+    adapter._cancel_voice_timeout = Mock()
+    adapter._reset_voice_timeout = Mock()
+    adapter._playback_timeout_for_audio = AsyncMock(return_value=10.0)
+    adapter._active_sessions = {"session": asyncio.Event()}
+    adapter._pending_messages = {}
+    adapter._stop_typing_quietly = AsyncMock()
+    return adapter
+
+
+async def _r3_write_first_pcm(adapter):
+    from gateway.streaming_tts_consumer import STREAMING_TTS_TICKET_KEY
+    ticket = adapter.issue_streaming_tts_ticket("900")
+    handle = await adapter.begin_streaming_tts(
+        "900", AudioFormat(), metadata={STREAMING_TTS_TICKET_KEY: ticket}
+    )
+    handle.resampler = SimpleNamespace(feed=lambda pcm: pcm)
+    await adapter.write_streaming_tts(handle, _R2_PCM)
+    return handle
+
+
+class TestReviewRound3(unittest.IsolatedAsyncioTestCase):
+    def test_split_terminator_and_bracket_stay_with_sentence(self):
+        from gateway.streaming_tts_consumer import VoiceSentenceChunker
+        chunker = VoiceSentenceChunker()
+        clauses = []
+        for delta in ("「え！", "？」", "次です。"):
+            clauses.extend(chunker.feed(delta))
+        clauses.extend(chunker.flush())
+        self.assertEqual(clauses, ["「え！？」", "次です。"])
+
+    def test_terminator_run_is_cut_once_the_next_character_arrives(self):
+        from gateway.streaming_tts_consumer import VoiceSentenceChunker
+        chunker = VoiceSentenceChunker()
+        self.assertEqual(chunker.feed("「え！"), [])
+        self.assertEqual(chunker.feed("？」"), [])
+        self.assertEqual(chunker.feed("次"), ["「え！？」"])  # short: still not merged (min_len ignored)
+        self.assertEqual(chunker.feed("です。"), [])
+        self.assertEqual(chunker.flush(), ["次です。"])
+
+    async def test_old_whole_file_does_not_cut_new_stream(self):
+        from plugins.platforms.discord import adapter as discord_adapter
+        adapter = _r3_make_adapter()
+        mixer = adapter._voice_mixers[1]
+        loop = asyncio.get_running_loop()
+        decoding = asyncio.Event()
+        release = threading.Event()
+
+        def decode(_path):
+            loop.call_soon_threadsafe(decoding.set)
+            if not release.wait(10):
+                raise TimeoutError("test did not release the old decode")
+            return _R2_PCM
+
+        with patch.object(discord_adapter, "_voice_mixer_module",
+                          return_value=SimpleNamespace(decode_to_pcm=decode)), \
+             patch.object(mixer, "play_speech", side_effect=lambda *a, **kw: mixer.stop_speech()):
+            fallback = asyncio.create_task(adapter.play_tts("900", "old-fallback.mp3"))
+            try:
+                await asyncio.wait_for(decoding.wait(), 5)
+                newer = await _r3_write_first_pcm(adapter)
+            finally:
+                release.set()
+                await asyncio.wait_for(fallback, 5)
+        self.assertFalse(newer.aborted)
+
+    async def test_old_turn_ticket_keeps_whole_file_off_a_newer_stream(self):
+        """The turn's own ticket rides to play_tts: a newer reply that began before the old
+        whole-file even started is not cut either, and the stale file is not played."""
+        from gateway.streaming_tts_consumer import STREAMING_TTS_TICKET_KEY
+        from plugins.platforms.discord import adapter as discord_adapter
+        adapter = _r3_make_adapter()
+        mixer = adapter._voice_mixers[1]
+        old_ticket = adapter.issue_streaming_tts_ticket("900")
+        newer = await _r3_write_first_pcm(adapter)
+        with patch.object(discord_adapter, "_voice_mixer_module",
+                          return_value=SimpleNamespace(decode_to_pcm=lambda _p: _R2_PCM)), \
+             patch.object(mixer, "play_speech") as play_speech:
+            result = await adapter.play_tts(
+                "900", "old-fallback.mp3", metadata={STREAMING_TTS_TICKET_KEY: old_ticket})
+        self.assertFalse(newer.aborted)
+        play_speech.assert_not_called()
+        self.assertFalse(result.success)
+
+    async def test_whole_file_fallback_carries_the_turn_ticket_to_play_tts(self):
+        """run_turn records the consumer's ticket when it falls back; the base adapter hands it
+        to play_tts in the metadata of that turn's whole-file playback."""
+        from gateway.run_turn import GatewayTurnMixin
+        from gateway.streaming_tts_consumer import STREAMING_TTS_TICKET_KEY
+        adapter = _r3_make_adapter()
+        consumer = SimpleNamespace(
+            finish=Mock(), wait_complete=AsyncMock(), abort=Mock(), done=True,
+            suppress_whole_file=False, ticket=(1, 7),
+        )
+        turn = SimpleNamespace(streaming_tts_consumer_holder=[consumer], session_key="s", run_generation=3)
+        runner = SimpleNamespace(_streaming_tts_should_abort_on_turn_end=Mock(return_value=False))
+        await GatewayTurnMixin._run_agent_finalize_streaming_tts(runner, turn, adapter)
+        self.assertEqual(adapter._pop_streaming_tts_turn_ticket("s", 3), (1, 7))
+        self.assertIsNone(adapter._pop_streaming_tts_turn_ticket("s", 3))  # popped once
+
+        from gateway.config import Platform, PlatformConfig
+        from gateway.platforms.base import BasePlatformAdapter, SendResult
+        from gateway.platforms.event import MessageEvent, MessageType
+        from gateway.session import SessionSource, build_session_key
+
+        class _Base(BasePlatformAdapter):
+            connect = disconnect = send_typing = stop_typing = AsyncMock()
+            get_chat_info = AsyncMock(return_value={})
+            send = AsyncMock(return_value=SendResult(success=True, message_id="1"))
+
+        base = _Base(PlatformConfig(enabled=True, token="t"), Platform.TELEGRAM)
+        base._keep_typing = AsyncMock()
+        base._should_auto_tts_for_chat = lambda _chat_id: True
+        base.play_tts = AsyncMock(return_value=SendResult(success=True))
+        event = MessageEvent(text="hi", message_type=MessageType.VOICE, message_id="voice-1",
+                             source=SessionSource(platform=Platform.TELEGRAM, chat_id="-1", chat_type="group"))
+        session_key = build_session_key(event.source)
+
+        async def handler(_event):
+            base._record_streaming_tts_turn_ticket(session_key, "voice-1", (1, 7))
+            return "reply text"
+
+        base.set_message_handler(handler)
+
+        def fake_tts(*, text, output_path=None):
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(output_path).write_bytes(b"audio")
+            return json.dumps({"success": True, "file_path": output_path})
+
+        with patch("tools.tts_tool.check_tts_requirements", return_value=True), \
+             patch("tools.tts_tool.text_to_speech_tool", side_effect=fake_tts):
+            await base._process_message_background(event, session_key)
+        base.play_tts.assert_awaited_once()
+        self.assertEqual(base.play_tts.await_args.kwargs["metadata"][STREAMING_TTS_TICKET_KEY], (1, 7))
+
+    async def test_busy_stop_cuts_previous_turn_audio(self):
+        from gateway.config import Platform
+        from gateway.run_agent_cache import GatewayAgentCacheMixin
+        from gateway.run_busy import GatewayBusySessionMixin
+        from types import MethodType
+        adapter = _r3_make_adapter()
+        prior = await _r3_write_first_pcm(adapter)
+        await adapter.finish_streaming_tts(prior)
+        source = SimpleNamespace(platform=Platform.DISCORD, chat_id="900")
+        event = SimpleNamespace(source=source, accept_interrupt=Mock())
+        runner = SimpleNamespace(
+            _peek_session_state=Mock(return_value=None),
+            _interrupt_running_turn=Mock(return_value=2),
+            _delivery_adapter_for=Mock(return_value=adapter),
+            _thread_metadata_for_source=Mock(return_value=None),
+            _overflow_queue=Mock(return_value=[]),
+            _drop_turn_slot=Mock(),
+        )
+        runner._interrupt_and_clear_session = MethodType(
+            GatewayAgentCacheMixin._interrupt_and_clear_session, runner
+        )
+        with patch("gateway.run_plugin_injection.person_input_joined_turn"), \
+             patch("tools.async_delegation.interrupt_for_session", return_value=False):
+            await GatewayBusySessionMixin._busy_stop_command(runner, event, "session", source)
+        self.assertTrue(prior.child.finished)
