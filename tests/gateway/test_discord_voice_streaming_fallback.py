@@ -323,7 +323,8 @@ class TestVoiceSilenceThreshold:
 
     def test_utterance_ends_after_one_second_of_silence(self):
         receiver = _receiver()
-        _buffer_speech(receiver, silent_for=1.1)
+        # 2s of speech: shorter utterances are held to be joined with the next one (LIL-668).
+        _buffer_speech(receiver, silent_for=1.1, seconds=2.0)
         done = receiver.check_silence()
         assert [user for user, _pcm in done] == [7]
 

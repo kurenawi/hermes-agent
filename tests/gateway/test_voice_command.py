@@ -1664,3 +1664,106 @@ class TestPcmToWav:
             assert w.getframerate() == 16000
             # 48kHz -> 16kHz is a 3x decimation of a 1s clip.
             assert w.getnframes() == 16000
+
+
+class TestVoiceReceiverShortUtteranceHold:
+    """LIL-668: short utterances are held and joined to the speaker's next utterance."""
+
+    BPS = 192000  # 48kHz, stereo, 16-bit
+    GAP = int(0.2 * 48000) * 2 * 2
+
+    def _make_receiver(self):
+        from plugins.platforms.discord.adapter import VoiceReceiver
+        mock_vc = MagicMock()
+        mock_vc._connection.secret_key = [0] * 32
+        mock_vc._connection.dave_session = None
+        mock_vc._connection.ssrc = 9999
+        mock_vc._connection.add_socket_listener = MagicMock()
+        mock_vc._connection.remove_socket_listener = MagicMock()
+        mock_vc._connection.hook = None
+        receiver = VoiceReceiver(mock_vc)
+        receiver.map_ssrc(100, 42)
+        return receiver
+
+    def _speak(self, receiver, seconds, fill=b"\x01", age_s=1.2):
+        receiver._buffers[100] = bytearray(fill * int(self.BPS * seconds))
+        receiver._last_packet_time[100] = time.monotonic() - age_s
+
+    def test_short_utterance_is_held_then_joined_with_next(self):
+        receiver = self._make_receiver()
+        self._speak(receiver, 0.6, fill=b"\x01")
+        assert receiver.check_silence() == []
+        self._speak(receiver, 0.8, fill=b"\x02")
+        completed = receiver.check_silence()
+        assert len(completed) == 1
+        user_id, pcm = completed[0]
+        assert user_id == 42
+        a, b = int(self.BPS * 0.6), int(self.BPS * 0.8)
+        assert len(pcm) == a + self.GAP + b
+        assert pcm[:a] == b"\x01" * a and pcm[-b:] == b"\x02" * b
+        assert pcm[a:a + self.GAP] == b"\x00" * self.GAP
+
+    def test_joined_pieces_still_short_keep_waiting(self):
+        receiver = self._make_receiver()
+        self._speak(receiver, 0.5)
+        assert receiver.check_silence() == []
+        self._speak(receiver, 0.5)
+        assert receiver.check_silence() == []
+        self._speak(receiver, 0.8)
+        completed = receiver.check_silence()
+        assert len(completed) == 1
+        assert len(completed[0][1]) == int(self.BPS * 0.5) * 2 + int(self.BPS * 0.8) + self.GAP * 2
+
+    def test_held_utterance_released_alone_after_long_silence(self):
+        receiver = self._make_receiver()
+        self._speak(receiver, 0.6)
+        assert receiver.check_silence() == []
+        pcm, uid, _last = receiver._held[100]
+        receiver._held[100] = (pcm, uid, time.monotonic() - 2.1)
+        completed = receiver.check_silence()
+        assert completed == [(42, pcm)]
+        assert receiver._held == {}
+
+    def test_held_waits_while_next_utterance_is_still_sounding(self):
+        receiver = self._make_receiver()
+        self._speak(receiver, 0.6)
+        assert receiver.check_silence() == []
+        pcm, uid, _ = receiver._held[100]
+        receiver._held[100] = (pcm, uid, time.monotonic() - 5.0)
+        self._speak(receiver, 2.0, fill=b"\x02", age_s=0.1)  # still talking
+        assert receiver.check_silence() == []
+        receiver._last_packet_time[100] = time.monotonic() - 1.2
+        completed = receiver.check_silence()
+        assert len(completed) == 1
+        assert len(completed[0][1]) == int(self.BPS * 0.6) + self.GAP + int(self.BPS * 2.0)
+
+    def test_long_utterance_goes_out_at_once(self):
+        receiver = self._make_receiver()
+        self._speak(receiver, 1.6)
+        completed = receiver.check_silence()
+        assert len(completed) == 1 and len(completed[0][1]) == int(self.BPS * 1.6)
+        assert receiver._held == {}
+
+    def test_hold_disabled_with_zero(self):
+        receiver = self._make_receiver()
+        receiver.SHORT_UTTERANCE_HOLD = 0
+        self._speak(receiver, 0.6)
+        assert len(receiver.check_silence()) == 1
+
+    def test_flush_pending_emits_held_and_discard_drops_it(self):
+        receiver = self._make_receiver()
+        self._speak(receiver, 0.6)
+        assert receiver.check_silence() == []
+        flushed = receiver.flush_pending()
+        assert len(flushed) == 1 and len(flushed[0][1]) == int(self.BPS * 0.6)
+        self._speak(receiver, 0.6)
+        assert receiver.check_silence() == []
+        self._speak(receiver, 0.7, age_s=0.1)
+        flushed = receiver.flush_pending()
+        assert len(flushed) == 1
+        assert len(flushed[0][1]) == int(self.BPS * 0.6) + self.GAP + int(self.BPS * 0.7)
+        self._speak(receiver, 0.6)
+        assert receiver.check_silence() == []
+        receiver.discard_pending()
+        assert receiver._held == {}
+        assert receiver.flush_pending() == []

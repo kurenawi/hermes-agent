@@ -661,6 +661,14 @@ class VoiceReceiver:
 
     SILENCE_THRESHOLD = 1.0    # seconds of silence → end of utterance (discord.voice_silence_threshold)
     MIN_SPEECH_DURATION = 0.5  # minimum seconds to process (skip noise)
+    # Short-utterance hold: a finished utterance shorter than SHORT_UTTERANCE_HOLD seconds is
+    # not sent to STT yet; it is joined in front of the same speaker's next utterance (with
+    # HOLD_JOIN_GAP seconds of silence between) so a sentence chopped by the silence cut is
+    # recognised in one piece.  It goes out alone once the speaker has been silent for
+    # HOLD_FLUSH_SILENCE seconds.  SHORT_UTTERANCE_HOLD = 0 disables the hold.
+    SHORT_UTTERANCE_HOLD = 1.5
+    HOLD_FLUSH_SILENCE = 2.0
+    HOLD_JOIN_GAP = 0.2
     SAMPLE_RATE = 48000        # Discord native rate
     CHANNELS = 2               # Discord sends stereo
     REKEY_FAILURE_STREAK = 25  # consecutive NaCl failures → re-resolve creds
@@ -691,6 +699,8 @@ class VoiceReceiver:
         self._lock = threading.Lock()
         self._buffers: dict[int, bytearray] = defaultdict(bytearray)
         self._last_packet_time: dict[int, float] = {}
+        # SSRC -> (pcm, user_id, last_packet_time) of a short utterance held for joining
+        self._held: dict[int, tuple[bytes, int, float]] = {}
         # Opus decoder per SSRC (each user needs own decoder state)
         self._decoders: dict[int, object] = {}
         # Pause flag: don't capture while bot is playing TTS
@@ -1103,14 +1113,46 @@ class VoiceReceiver:
                         # SSRC unmapped (SPEAKING missing after rejoin) — infer from channel.
                         user_id = self._infer_user_for_ssrc(ssrc)
                     if user_id:
-                        completed.append((user_id, bytes(buf)))
+                        pcm = self._join_held(ssrc, bytes(buf))
+                        pcm_duration = self._pcm_seconds(pcm)
+                        if (pcm_duration < self.SHORT_UTTERANCE_HOLD
+                                and silence_duration < self.HOLD_FLUSH_SILENCE):
+                            self._held[ssrc] = (pcm, user_id, last_time)
+                            logger.info("Voice: holding short utterance ssrc=%d (%.2fs)", ssrc, pcm_duration)
+                        else:
+                            completed.append((user_id, pcm))
                     self._buffers[ssrc] = bytearray()
                     self._last_packet_time.pop(ssrc, None)
                 elif silence_duration >= self.SILENCE_THRESHOLD * 2:
                     # Stale buffer with no valid user — discard
                     self._buffers.pop(ssrc, None)
                     self._last_packet_time.pop(ssrc, None)
+            # Release held short utterances once the speaker stayed silent long enough and is not
+            # in the middle of a new utterance (a new one still sounding gets the held audio joined).
+            for ssrc, (pcm, user_id, held_last) in list(self._held.items()):
+                if now - held_last < self.HOLD_FLUSH_SILENCE:
+                    continue
+                if self._buffers.get(ssrc) and now - self._last_packet_time.get(ssrc, now) < self.SILENCE_THRESHOLD:
+                    continue
+                del self._held[ssrc]
+                logger.info("Voice: releasing held utterance ssrc=%d (%.2fs)", ssrc, self._pcm_seconds(pcm))
+                completed.append((user_id, pcm))
         return completed
+
+    def _pcm_seconds(self, pcm: bytes) -> float:
+        # 48kHz, 16-bit, stereo = 192000 bytes/sec
+        return len(pcm) / (self.SAMPLE_RATE * self.CHANNELS * 2)
+
+    def _join_held(self, ssrc: int, pcm: bytes) -> bytes:
+        """Prepend the held short utterance of *ssrc* (if any) to *pcm*; caller holds the lock."""
+        held = self._held.pop(ssrc, None)
+        if held is None:
+            return pcm
+        held_pcm = held[0]
+        gap = b"\x00" * (int(self.HOLD_JOIN_GAP * self.SAMPLE_RATE) * self.CHANNELS * 2)
+        logger.info("Voice: joined held utterance ssrc=%d (%.2fs + %.2fs)", ssrc,
+                    self._pcm_seconds(held_pcm), self._pcm_seconds(pcm))
+        return held_pcm + gap + pcm
 
     def flush_pending(self) -> list:
         """Return buffered utterances that have not yet reached silence."""
@@ -1125,9 +1167,13 @@ class VoiceReceiver:
                     if not user_id:
                         user_id = self._infer_user_for_ssrc(ssrc)
                     if user_id:
-                        completed.append((user_id, bytes(buf)))
+                        completed.append((user_id, self._join_held(ssrc, bytes(buf))))
                 self._buffers.pop(ssrc, None)
                 self._last_packet_time.pop(ssrc, None)
+            # Held short utterances with no follow-up go out on their own.
+            for ssrc, (pcm, user_id, _held_last) in list(self._held.items()):
+                completed.append((user_id, pcm))
+            self._held.clear()
         return completed
 
     def discard_pending(self) -> None:
@@ -1135,6 +1181,7 @@ class VoiceReceiver:
         with self._lock:
             self._buffers.clear()
             self._last_packet_time.clear()
+            self._held.clear()
 
     # --- PCM -> WAV conversion (for Whisper STT) ---
 
