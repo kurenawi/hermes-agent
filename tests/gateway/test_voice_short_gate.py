@@ -162,14 +162,29 @@ async def test_choice_clarify_is_not_cancelled_by_a_short_voice_transcript(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_short_voice_skip_does_not_skip_a_choice_clarify(tmp_path, monkeypatch):
+@pytest.mark.parametrize("text", ["skip", "\u017fkip", "SKIP", "9"])
+async def test_short_voice_never_skips_or_is_consumed_by_a_choice_clarify(tmp_path, monkeypatch, text):
     from tools import clarify_gateway as cg
     runner, source, key = _runner(tmp_path, monkeypatch)
     monkeypatch.setattr(runner, "_refused_clarify", lambda event, cid: None)
     cg.register("clar-vg-2", key, "A or B?", ["A", "B"], authority={})
     try:
-        assert await runner._hm_clarify_reply(_voice(source, "skip"), source, key) is None
-        assert cg.get_pending("clar-vg-2") is not None, "a short voice 'skip' settled the clarify"
+        assert await runner._hm_clarify_reply(_voice(source, text), source, key) is None, text
+        assert cg.get_pending("clar-vg-2") is not None, f"short voice {text!r} settled the clarify"
+    finally:
+        cg.clear_session(key)
+
+
+@pytest.mark.asyncio
+async def test_short_voice_valid_pick_still_answers_a_choice_clarify(tmp_path, monkeypatch):
+    from tools import clarify_gateway as cg
+    runner, source, key = _runner(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_refused_clarify", lambda event, cid: None)
+    monkeypatch.setattr(runner, "_delivery_adapter_for", lambda _source: None)
+    cg.register("clar-vg-3", key, "A or B?", ["A", "B"], authority={})
+    try:
+        assert await runner._hm_clarify_reply(_voice(source, "2"), source, key) == ""
+        assert cg.get_pending("clar-vg-3") is None
     finally:
         cg.clear_session(key)
 
@@ -194,6 +209,24 @@ async def test_short_voice_during_agent_setup_never_overwrites_a_queued_request(
         await runner._hm_handle_running_session_message(_voice(source, text, f"v{i}"), source, key)
     queued = [adapter._pending_messages[key].text, *[e.text for e in state.conversation.queued_events]]
     assert queued == [REAL_INTERRUPT, "ぺろ", "ですね"], queued
+
+
+@pytest.mark.asyncio
+async def test_a_later_message_never_overwrites_a_queued_short_voice(tmp_path, monkeypatch):
+    """review c2: short voice first, then typed text, during agent setup."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    runner, source, key = _runner(tmp_path, monkeypatch)
+    adapter = _Slot()
+    monkeypatch.setattr(runner, "_delivery_adapter_for", lambda _source: adapter)
+    monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda _source: "interrupt")
+    monkeypatch.setattr("gateway.run_inbound.pending_setup_busy_notice", lambda *a, **k: None)
+    state = runner._session_state(key)
+    state.turn.agent = _AGENT_PENDING_SENTINEL
+    for event in (_voice(source, "ぺろ", "v1"), _voice(source, "ですね", "v2"),
+                  MessageEvent(text="続けて", message_type=MessageType.TEXT, source=source, message_id="t3")):
+        await runner._hm_handle_running_session_message(event, source, key)
+    queued = [adapter._pending_messages[key].text, *[e.text for e in state.conversation.queued_events]]
+    assert queued == ["ぺろ", "ですね", "続けて"], queued
 
 
 CHAT = "15551234567@s.whatsapp.net"

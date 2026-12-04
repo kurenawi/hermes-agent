@@ -655,6 +655,11 @@ def _discord_ready_timeout_seconds() -> float:
     return 30.0
 
 
+def _write_json_file(path: str, row: dict) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(row, f, ensure_ascii=False)
+
+
 class _Utterance(tuple):
     """``(user_id, pcm)`` that also carries ``last_time``: the monotonic time of the utterance's
     last packet (used to ask the capturing connection's mixer whether the bot was speaking)."""
@@ -4137,8 +4142,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         from plugins.platforms.discord import voice_short_gate as vg
         candidate = vg.drop_during_playback(transcript, vg.playing(playback_gap), vg.interrupt_phrases())
         probe_id = os.path.splitext(os.path.basename(wav_path))[0]
-        gap_txt = "none" if playback_gap is None else f"{playback_gap:.3f}"
-        logger.info("Voice gate probe: id=%s norm_chars=%d playback_gap=%s gap_max=%.3f max_chars=%d candidate=%s",
+        gap_txt = "none" if playback_gap is None else f"{playback_gap:.6f}"
+        logger.info("Voice gate probe: id=%s norm_chars=%d playback_gap=%s gap_max=%.6f max_chars=%d candidate=%s",
                     probe_id, len(vg.norm(transcript)), gap_txt, vg.PLAYBACK_GAP_MAX, vg.GATE_A_MAX_CHARS,
                     candidate)
         if not candidate:
@@ -4148,12 +4153,16 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             from hermes_constants import get_hermes_home
             out_dir = os.path.join(str(get_hermes_home()), "cache", "voice-gate-candidates")
             os.makedirs(out_dir, exist_ok=True)
-            shutil.copyfile(wav_path, os.path.join(out_dir, probe_id + ".wav"))
-            with open(os.path.join(out_dir, probe_id + ".json"), "w", encoding="utf-8") as f:
-                json.dump({"id": probe_id, "time": dt.datetime.now().isoformat(timespec="seconds"),
-                           "transcript": transcript, "norm_chars": len(vg.norm(transcript)),
-                           "playback_gap": playback_gap, "gap_max": vg.PLAYBACK_GAP_MAX,
-                           "max_chars": vg.GATE_A_MAX_CHARS}, f, ensure_ascii=False)
+            # Write to a temp name and rename: a half-written file never carries the final name.
+            for name, write in ((probe_id + ".wav", lambda tmp: shutil.copyfile(wav_path, tmp)),
+                                (probe_id + ".json", lambda tmp: _write_json_file(tmp, {
+                                    "id": probe_id, "time": dt.datetime.now().isoformat(timespec="seconds"),
+                                    "transcript": transcript, "norm_chars": len(vg.norm(transcript)),
+                                    "playback_gap": playback_gap, "gap_max": vg.PLAYBACK_GAP_MAX,
+                                    "max_chars": vg.GATE_A_MAX_CHARS}))):
+                tmp = os.path.join(out_dir, "." + name + ".tmp")
+                write(tmp)
+                os.replace(tmp, os.path.join(out_dir, name))
         except Exception as e:  # measurement must never cost the utterance
             logger.warning("Voice gate probe could not keep candidate %s: %s", probe_id, e)
 

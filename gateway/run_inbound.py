@@ -404,10 +404,15 @@ class GatewayInboundMixin(
         # they can retry; on timeout the agent unblocks with an empty response.
         if not _raw_clarify_reply or _raw_clarify_reply.startswith("/"):
             return None
-        if (_pending_clarify.choices and self._short_voice_must_not_interrupt(event)
-                and _raw_clarify_reply.strip().lower() == _clarify_mod.SKIP_WORD):
-            # A short voice transcript never skips a choice clarify (ASR phantom); busy routing queues it.
-            return None
+        if _pending_clarify.choices and self._short_voice_must_not_interrupt(event):
+            # A short voice transcript (maybe an ASR phantom) may answer a choice clarify only with a
+            # valid pick; it never skips it, never cancels it and is never consumed as an invalid
+            # selection. Anything else goes on to busy routing, which queues it.
+            _coerced, _reason = _clarify_mod._coerce_text_response_detailed(_pending_clarify, _raw_clarify_reply)
+            if _coerced is None or _coerced == _clarify_mod.SKIPPED:
+                logger.info("Gateway kept pending clarify for a short voice transcript (session=%s, id=%s)",
+                            _quick_key, _pending_clarify.clarify_id)
+                return None
         # Settle only the clarify the sender was checked against: transcription awaits, and the
         # session may hold another member's question by now. If ours is gone, this is a message.
         _text_outcome = _clarify_mod.attempt_text_response(_pending_clarify.clarify_id, _raw_clarify_reply)
@@ -441,12 +446,6 @@ class GatewayInboundMixin(
             # armed for retry — don't cancel, don't treat as an unrelated follow-up.
             return _retain("invalid selection attempt")
         if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE:
-            if self._short_voice_must_not_interrupt(event):
-                # A 1-5 character voice transcript (speaker echo, ASR phantom) neither answers nor
-                # cancels the clarify; normal busy routing queues it (gateway/voice_short_gate.py).
-                logger.info("Gateway kept pending clarify for a short voice transcript (session=%s, id=%s)",
-                            _quick_key, _pending_clarify.clarify_id)
-                return None
             # Native-choice prompts reject unmatched prose so it continues through normal busy
             # routing. Release this clarify first: redirect() degrades to steer() while tools
             # execute, and that steer cannot drain until the clarify tool returns.
@@ -886,8 +885,12 @@ class GatewayInboundMixin(
                 self._release_running_agent_state(_quick_key)
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
                 return EphemeralReply(t("gateway.stop.force_stopped_pending"))
-            if self._short_voice_must_not_interrupt(event):
-                # FIFO: a short voice transcript (ASR phantom) never overwrites a queued request.
+            _slot = getattr(self._delivery_adapter_for(source), "_pending_messages", None)
+            _head = _slot.get(_quick_key) if isinstance(_slot, dict) else None
+            if self._short_voice_must_not_interrupt(event) or (
+                    _head is not None and self._short_voice_must_not_interrupt(_head)):
+                # FIFO: a short voice transcript (ASR phantom) never overwrites a queued request,
+                # and a later message never overwrites a queued short voice one.
                 self._queue_or_replace_pending_event(_quick_key, event)
             else:
                 self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start

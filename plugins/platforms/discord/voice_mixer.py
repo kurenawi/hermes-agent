@@ -359,7 +359,9 @@ class VoiceMixer(discord.AudioSource):
                     last_end = end
             if last_end is None:
                 return None
-            return max(t - last_end, 1e-9)  # the span end is exclusive: never 0.0 outside a frame
+            # The span end is exclusive: never 0.0 outside a frame, and >= 1 us so the probe's
+            # 6-decimal log line never prints it as 0.000000.
+            return max(t - last_end, 1e-6)
 
     def read(self) -> bytes:
         """One 20 ms mixed PCM frame (always FRAME_SIZE bytes) — never b"", which would stop

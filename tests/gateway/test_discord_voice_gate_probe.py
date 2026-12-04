@@ -85,7 +85,7 @@ def test_read_delayed_by_5ms_is_not_bridged(monkeypatch):
 
 def test_frame_end_is_exclusive(monkeypatch):
     mixer = _mixer_reading(monkeypatch, [(100.0, 8000)])
-    assert mixer.speech_gap_at(100.0 + 0.020) > 0.0
+    assert mixer.speech_gap_at(100.0 + 0.020) >= 1e-6  # still positive after the probe's 6 decimals
 
 
 def test_overlapping_frames_form_one_span(monkeypatch):
@@ -278,6 +278,28 @@ def test_plugin_reads_stop_phrases_like_the_tools_loader(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_tiny_gap_is_logged_nonzero(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    await _process(_adapter_with(_receiver()), "ありがとう", 1e-6, caplog)
+    probes = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Voice gate probe:")]
+    assert PROBE_RE.search(probes[0]).group(3) == "0.000001"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_json_write_leaves_no_final_json(tmp_path, monkeypatch, caplog):
+    from plugins.platforms.discord import adapter as mod
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    def half_write(path, row):
+        Path(path).write_text('{"transcript":', encoding="utf-8")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mod, "_write_json_file", half_write)
+    assert await _process(_adapter_with(_receiver()), "ありがとう", 0.0, caplog) == 1
+    assert not list((tmp_path / "cache" / "voice-gate-candidates").glob("*.json"))
+
+
+@pytest.mark.asyncio
 async def test_probe_excludes_a_configured_stop_phrase(tmp_path, monkeypatch, caplog):
     import hermes_cli.config as hc
     monkeypatch.setattr(hc, "load_config", lambda: {"voice": {"stop_phrases": ["切って"]}})
@@ -312,5 +334,9 @@ async def test_probe_logs_and_keeps_only_candidates_and_never_drops(tmp_path, mo
         assert row["transcript"] == transcript and row["playback_gap"] == gap
         assert kept[0].with_suffix(".wav").exists()
         assert f"id={row['id']} " in probes[0]
+    gap_logged = PROBE_RE.search(probes[0]).group(3)
+    assert gap_logged == ("none" if gap is None else f"{gap:.6f}")
+    if candidate:
+        assert not list((tmp_path / "cache" / "voice-gate-candidates").glob(".*.tmp")), "temp file left"
     counts = [m for r in caplog.records if (m := VOICE_COUNT_RE.search(r.getMessage()))]
     assert [int(m.group(2)) for m in counts] == [len(transcript)], "existing line changed"
