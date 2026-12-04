@@ -698,6 +698,12 @@ class GatewayBusySessionMixin:
             if event.allow_gateway_control and has_blocking_approval(session_key):
                 _raw_text = (event.text or "").strip().lower()
                 _match = self._plaintext_approval_words().get(_raw_text)
+                if _match is not None and _match[0] == "approve" and self._short_voice_must_not_interrupt(event):
+                    # A 1-5 char live voice transcript ("はい", "了解", "ok") may be an ASR phantom: it
+                    # never approves a dangerous command (pacy 2026-12-05). Buttons or typed text do;
+                    # a spoken deny still works (fail-safe).
+                    logger.info("Plain-text approval ignored for a short voice transcript: session=%s", session_key)
+                    _match = None
                 if _match is not None:
                     _verb, _normalized_args = _match
                     _approval_handler = (

@@ -268,3 +268,73 @@ async def test_authority_admission_end_to_end(tmp_path, monkeypatch, text, inter
         assert bool(agent.interrupts) is interrupted, agent.interrupts
     finally:
         runner.session_store.close_all_db_handles()
+
+
+# --- pacy Q10 (2026-12-05): a short voice transcript never approves ---------------------------
+
+@pytest.fixture
+def _ja(monkeypatch):
+    """pacy runs the gateway in Japanese (display.language: ja)."""
+    from agent import i18n
+    monkeypatch.setenv("HERMES_LANGUAGE", "ja")
+    monkeypatch.setattr(i18n, "get_language", lambda: "ja")
+    i18n.reset_language_cache()
+    yield
+    monkeypatch.undo()
+    i18n.reset_language_cache()  # no cached "ja" leaks into later tests
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,approves", [("はい", False), ("了解", False), ("ok", False), ("確認", False),
+                                           ("いいえ", True), ("キャンセル", True)])
+async def test_short_voice_never_approves_a_dangerous_command(tmp_path, monkeypatch, _ja, text, approves):
+    """approves=True rows are denies: a spoken deny is fail-safe and still answers."""
+    runner, source, key = _runner(tmp_path, monkeypatch)
+    calls = []
+
+    async def handler(event):
+        calls.append(event.text)
+
+    monkeypatch.setattr("tools.approval.has_blocking_approval", lambda _key: True)
+    monkeypatch.setattr(runner, "_handle_approve_command", handler)
+    monkeypatch.setattr(runner, "_handle_deny_command", handler)
+    monkeypatch.setattr(runner, "_delivery_adapter_for", lambda _source: None)
+    consumed = await runner._route_plaintext_approval_while_busy(_voice(source, text), key)
+    assert consumed is approves and bool(calls) is approves, (text, calls)
+
+
+@pytest.mark.asyncio
+async def test_typed_yes_still_approves(tmp_path, monkeypatch, _ja):
+    runner, source, key = _runner(tmp_path, monkeypatch)
+    calls = []
+
+    async def handler(event):
+        calls.append(event.text)
+
+    monkeypatch.setattr("tools.approval.has_blocking_approval", lambda _key: True)
+    monkeypatch.setattr(runner, "_handle_approve_command", handler)
+    monkeypatch.setattr(runner, "_delivery_adapter_for", lambda _source: None)
+    typed = MessageEvent(text="はい", message_type=MessageType.TEXT, source=source, message_id="t1")
+    assert await runner._route_plaintext_approval_while_busy(typed, key) is True
+    assert calls == ["/approve"]
+
+
+@pytest.mark.asyncio
+# "キャンセル" is a stop phrase, which always passes the gate, so the deny row uses "いいえ".
+@pytest.mark.parametrize("text,resolves", [("はい", False), ("承認", False), ("常に", False), ("いいえ", True), ("キャンセル", True)])
+async def test_short_voice_never_confirms_a_destructive_slash_command(tmp_path, monkeypatch, _ja, text, resolves):
+    from tools import slash_confirm
+    runner, source, key = _runner(tmp_path, monkeypatch)
+    choices = []
+
+    async def fake_resolve(_key, _cid, choice):
+        choices.append(choice)
+        return "done"
+
+    monkeypatch.setattr(slash_confirm, "get_pending", lambda _key: {"confirm_id": "1", "command": "reset"})
+    monkeypatch.setattr(slash_confirm, "resolve", fake_resolve)
+    monkeypatch.setattr(slash_confirm, "clear_if_stale", lambda _key: None)
+    monkeypatch.setattr(runner, "_refused_slash_confirm", lambda *a: None)
+    out = await runner._hm_slash_confirm_reply(_voice(source, text), key)
+    assert (out is not None) is resolves and bool(choices) is resolves, (text, out, choices)

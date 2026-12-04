@@ -557,6 +557,12 @@ class GatewayInboundMixin(
             self._SLASH_CONFIRM_CMD_CHOICES.get(event.get_command())
             or self._slash_confirm_text_choices().get(_norm_reply)
         )
+        if (_confirm_choice is not None and _confirm_choice != "cancel"
+                and self._short_voice_must_not_interrupt(event)):
+            # A 1-5 char live voice transcript may be an ASR phantom: it never confirms a destructive
+            # slash command (pacy 2026-12-05); the confirm stays pending for a button or typed reply.
+            logger.info("Slash confirm left pending for a short voice transcript (session=%s)", _quick_key)
+            return None
         if _confirm_choice is not None:
             if _refusal := self._refused_slash_confirm(event, _quick_key, _pending_confirm.get("confirm_id") or ""):
                 return _refusal  # left pending for its requester
