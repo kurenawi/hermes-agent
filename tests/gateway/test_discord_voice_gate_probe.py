@@ -28,6 +28,9 @@ _GUILD, _USER, _SSRC = 1, 42, 100
 BPS = 48000 * 2 * 2
 # The line tools/voice-latency/vc_short_utterances.py and vc_latency.py parse (hermes-workspace).
 VOICE_COUNT_RE = re.compile(r"Voice input from user (\d+) \((\d+) chars\)\s*$")
+# The probe line vc_short_utterances.py --gate-a parses (its PROBE_RE, copied).
+PROBE_RE = re.compile(r"Voice gate probe: id=(\S+) norm_chars=(\d+) playback_gap=(\S+) gap_max=(\S+) "
+                      r"max_chars=(\d+) candidate=(True|False)\s*$")
 
 
 class _Clock:
@@ -241,6 +244,7 @@ async def test_probe_logs_and_keeps_only_candidates_and_never_drops(tmp_path, mo
     assert await _process(adapter, transcript, gap, caplog) == 1, "phase 0 must not drop anything"
     probes = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Voice gate probe:")]
     assert len(probes) == 1 and probes[0].endswith(f"candidate={candidate}"), probes
+    assert PROBE_RE.search(probes[0]), "the --gate-a report would not read this line"
     kept = sorted((tmp_path / "cache" / "voice-gate-candidates").glob("*.json")) \
         if (tmp_path / "cache" / "voice-gate-candidates").exists() else []
     assert len(kept) == (1 if candidate else 0)
