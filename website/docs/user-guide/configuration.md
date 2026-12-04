@@ -2786,6 +2786,20 @@ stt:
 The final prompt is sent to the configured STT provider alongside the audio file. Keep secrets and session-derived context out of `stt.prompt` and out of anything a `pre_transcription` hook returns, especially when the provider is a hosted API rather than local `faster-whisper`.
 :::
 
+### Mis-hearing note (glossary for the agent)
+
+`stt.glossary` tells the **agent**, not the STT backend, which words speech recognition tends to get wrong. Each key is the written form; the value is a string or list of the ways STT has written it:
+
+```yaml
+stt:
+  glossary:
+    OrbStack: [オーブスタック]
+    Hermes: [ヘルメス, エルメス]
+    macOS: マックオエス
+```
+
+When it is set, every gateway user message that came from speech (a transcribed voice message, or a Discord voice-channel utterance) reaches the agent with one extra line: that the text is a speech transcript that may contain mis-heard words, plus the glossary. The transcript itself is never rewritten, and the echoed `🎙️` transcript is unchanged. Voice messages carry the line after their transcript; a voice-channel utterance carries it beside the user message (the stored user text stays exactly as heard). Typed messages never get it. Unset or empty (the default) adds nothing.
+
 ## Voice Mode (CLI)
 
 ```yaml

@@ -1146,6 +1146,9 @@ DEFAULT_CONFIG = {
         # overrides it; "en" because Whisper auto-detect misreads short clips; "" = auto; "es", ...
         "language": "en",
         "streaming": False,  # live partial text while speaking (openai/xai/elevenlabs); failure = file path
+        # For the agent, not the STT backend: written form -> how STT wrote it (str or list). Set = each
+        # spoken gateway message gets a one-line "may contain mis-heard words" note with it; {} = none.
+        "glossary": {},
         # Pre-upload ffmpeg silence trim (local whisper uses VAD); failure = raw upload.
         "cloud_trim_silence": True,
         "cloud_trim_threshold_db": -40,  # quieter than this counts as silence

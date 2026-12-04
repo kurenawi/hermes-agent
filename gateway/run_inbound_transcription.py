@@ -11,6 +11,7 @@ from collections import OrderedDict
 from typing import Optional
 
 from gateway.run_common import _UNSET
+from gateway.voice_transcript_note import misheard_note
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -158,7 +159,7 @@ class GatewayInboundTranscriptionMixin:
         ``(enriched_text, successful_transcripts)``; the transcripts (input order; empty if every clip
         failed or STT is disabled) let callers echo them back before the agent loop. ``clip_memo``
         (path → ``_transcribe_one_clip`` result) skips clips an earlier pass already transcribed."""
-        from gateway.run import _probe_audio_duration
+        from gateway.run import _load_gateway_config, _probe_audio_duration
         audio_paths = await asyncio.to_thread(_dedupe_audio_paths, audio_paths)
         if not stt_enabled_for_turn(self):
             notes = []
@@ -201,6 +202,9 @@ class GatewayInboundTranscriptionMixin:
                 logger.error("Transcription error: %s", e)
                 enriched_parts.append(self._untranscribed_audio_note(path))
 
+        # Once per message, after the transcripts it qualifies; the transcripts stay as heard.
+        if successful_transcripts and (note := misheard_note(_load_gateway_config())):
+            enriched_parts.append(note)
         if enriched_parts:
             user_text = self._prepend_media_prefix("\n\n".join(enriched_parts), user_text)
         return user_text, successful_transcripts

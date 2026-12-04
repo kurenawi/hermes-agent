@@ -26,6 +26,7 @@ from gateway.session import (
 from gateway.session_transcript import TranscriptReadError
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
+from gateway.voice_transcript_note import spoken_transcript_note
 from hermes_constants import get_hermes_home_override
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -850,6 +851,10 @@ class GatewayTurnPrepareMixin:
         _vc_note = self._voice_channel_sidecar_note(event, source, session_key)
         if _vc_note:
             turn_sidecar_notes.append(_vc_note)
+        # A voice-channel utterance's text IS its transcript: the mis-hearing note rides the sidecar so
+        # the persisted user text stays exactly as heard (voice clips get it from their enrichment).
+        if _asr_note := spoken_transcript_note(event, _load_gateway_config()):
+            turn_sidecar_notes.append(_asr_note)
 
         # Auto-analyze user images so the model gets a description plus the local path.
         message_text = await self._prepare_profile_scoped_inbound_message_text(
