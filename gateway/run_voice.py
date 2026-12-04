@@ -422,7 +422,7 @@ class GatewayVoiceMixin:
         # Synthetic MessageEvent for the normal pipeline; the SimpleNamespace raw_message lets
         # _get_guild_id() extract guild_id so _send_voice_reply() plays audio in the voice channel.
         event = MessageEvent(
-            source=source, text=transcript, message_type=MessageType.VOICE,
+            source=source, text=transcript, message_type=MessageType.VOICE, spoken_transcript=True,
             raw_message=SimpleNamespace(guild_id=guild_id, guild=None),
             channel_prompt=channel_prompt, auto_skill=auto_skill)
         await adapter.handle_message(event)

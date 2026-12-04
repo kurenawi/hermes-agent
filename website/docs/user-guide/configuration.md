@@ -2798,7 +2798,7 @@ stt:
     macOS: マックオエス
 ```
 
-When it is set, every gateway user message that came from speech (a transcribed voice message, or a Discord voice-channel utterance) reaches the agent with one extra line: that the text is a speech transcript that may contain mis-heard words, plus the glossary. The transcript itself is never rewritten, and the echoed `🎙️` transcript is unchanged. Voice messages carry the line after their transcript; a voice-channel utterance carries it beside the user message (the stored user text stays exactly as heard). Typed messages never get it. Unset or empty (the default) adds nothing.
+When it is set, every gateway user message that came from speech (a transcribed voice message, or a Discord voice-channel utterance) reaches the agent with one extra line: that the text is a speech transcript that may contain mis-heard words, plus the glossary. The transcript itself is never rewritten, and the echoed `🎙️` transcript is unchanged. Voice messages carry the line after their transcript (worded about the quoted transcript, so a typed reply that quotes a voice note is not called spoken); a voice-channel utterance carries it beside the user message (the stored user text stays exactly as heard). Typed messages never get it. Unset or empty (the default) adds nothing.
 
 ## Voice Mode (CLI)
 

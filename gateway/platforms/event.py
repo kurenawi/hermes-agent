@@ -143,6 +143,10 @@ class MessageEvent:
     # unknown). For adapters whose ``media_urls`` are random cache names (relay); the name is
     # display data only, never a path. Appended for positional compat.
     media_filenames: list[str] = field(default_factory=list)
+    # The text IS a speech transcript the gateway made (a Discord voice-channel utterance), so the agent
+    # is told it may be mis-heard. ``message_type`` VOICE cannot say so: Discord also types a typed
+    # reply to a voice message VOICE. Native admission carries it. Appended for positional compat.
+    spoken_transcript: bool = False
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)

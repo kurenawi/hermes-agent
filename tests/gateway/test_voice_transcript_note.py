@@ -3,11 +3,11 @@ transcript itself, typed messages, and an unset glossary stay exactly as before.
 
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.config import GatewayConfig, Platform
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionSource
@@ -104,25 +104,79 @@ TRANSCRIPT = "オーブスタックの設定はベッドで送るね"
 
 @pytest.mark.asyncio
 async def test_voice_channel_utterance_reaches_the_agent_with_the_note_and_is_stored_as_heard(tmp_path, monkeypatch):
-    event = MessageEvent(text=TRANSCRIPT, source=_source(), message_type=MessageType.VOICE)
+    event = MessageEvent(text=TRANSCRIPT, source=_source(), message_type=MessageType.VOICE, spoken_transcript=True)
     model_input, stored = await _run_turn(tmp_path, monkeypatch, event, GLOSSARY_CONFIG)
-    assert TRANSCRIPT in model_input
-    assert NOTE_MARK in model_input and "OrbStack: オーブスタック" in model_input and "別途: ベッド" in model_input
-    # The note rides beside the message: the stored user text is the transcript, untouched.
-    assert stored and TRANSCRIPT in stored[0] and NOTE_MARK not in stored[0]
+    assert model_input.startswith(TRANSCRIPT)
+    assert "this user message was transcribed from speech" in model_input and NOTE_MARK in model_input
+    assert "OrbStack: オーブスタック" in model_input and "別途: ベッド" in model_input
+    # The note rides beside the message: the stored user text is the transcript, byte for byte.
+    assert stored == [TRANSCRIPT]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message_type, config", [
-    (MessageType.TEXT, GLOSSARY_CONFIG),   # typed text never gets it
-    (MessageType.VOICE, {}),               # unset glossary: upstream behaviour
-    (MessageType.VOICE, {"stt": {"glossary": {}}}),
+@pytest.mark.parametrize("message_type, spoken, config", [
+    (MessageType.TEXT, False, GLOSSARY_CONFIG),    # typed text never gets it
+    # Discord types a typed reply to a voice message VOICE; when that clip could not be fetched the
+    # event reaches the turn as VOICE text with no media. It was typed, so no note.
+    (MessageType.VOICE, False, GLOSSARY_CONFIG),
+    (MessageType.VOICE, True, {}),                 # unset glossary: upstream behaviour
+    (MessageType.VOICE, True, {"stt": {"glossary": {}}}),
 ])
-async def test_typed_text_or_unset_glossary_gets_no_note(tmp_path, monkeypatch, message_type, config):
-    event = MessageEvent(text=TRANSCRIPT, source=_source(), message_type=message_type)
-    model_input, _stored = await _run_turn(tmp_path, monkeypatch, event, config)
+async def test_typed_text_or_unset_glossary_gets_no_note(tmp_path, monkeypatch, message_type, spoken, config):
+    event = MessageEvent(text=TRANSCRIPT, source=_source(), message_type=message_type, spoken_transcript=spoken)
+    model_input, stored = await _run_turn(tmp_path, monkeypatch, event, config)
     assert TRANSCRIPT in model_input
     assert NOTE_MARK not in model_input
+    assert stored == [TRANSCRIPT]
+
+
+@pytest.mark.asyncio
+async def test_a_voice_channel_utterance_is_marked_spoken_where_it_is_built(tmp_path):
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.adapters, runner._voice_mode, runner._session_db = {}, {}, None
+    runner.session_store = MagicMock()
+    runner._is_user_authorized = lambda source: True
+    adapter = AsyncMock()
+    adapter._voice_text_channels, adapter._voice_sources = {111: 123}, {}
+    adapter._client = MagicMock()
+    adapter._client.get_channel = MagicMock(return_value=AsyncMock())
+    adapter.handle_message = AsyncMock()
+    adapter._thread_id_and_chat_for_channel = MagicMock(return_value=(None, "123"))
+    adapter.build_source = MagicMock(side_effect=lambda **kw: SessionSource(platform=Platform.DISCORD, **kw))
+    runner.adapters[Platform.DISCORD] = adapter
+    await runner._handle_voice_channel_input(111, 42, TRANSCRIPT)
+    event = adapter.handle_message.call_args[0][0]
+    assert (event.text, event.spoken_transcript) == (TRANSCRIPT, True)
+
+
+@pytest.mark.asyncio
+async def test_native_admission_keeps_the_spoken_mark(tmp_path, monkeypatch):
+    """Every inbound event is replayed from its admission envelope; a queued utterance keeps its mark."""
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_envelope import restore_native
+    from persistence_assembly import close_stores_under
+    from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
+    chat = "15551234567@s.whatsapp.net"
+    monkeypatch.setenv("WHATSAPP_ALLOWED_USERS", "15551234567")
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    adapter = WhatsAppAdapter(PlatformConfig(enabled=True, extra={"session_path": str(tmp_path / "wa")}))
+    adapter.gateway_runner, runner.adapters = runner, {Platform.WHATSAPP: adapter}
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="spoken")
+    runner._wire_adapter_handlers(adapter)
+    source = adapter.build_source(chat_id=chat, user_id=chat, chat_type="dm")
+    try:
+        replays = {}
+        for message_id, spoken in (("s1", True), ("s2", False)):
+            receipt = await authority.admit_native(MessageEvent(
+                text=TRANSCRIPT, source=source, message_id=message_id,
+                message_type=MessageType.VOICE, spoken_transcript=spoken))
+            rows = authority.persistence.admissions.list(session_id=receipt.ref.session_id, pending_only=False)
+            row = next(r for r in rows if r.request_id == message_id)
+            replays[message_id] = restore_native(row.payload, runner)
+        assert replays["s1"].spoken_transcript is True
+        assert replays["s2"].spoken_transcript is False
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
 
 
 def _clip_runner():
@@ -149,6 +203,19 @@ async def test_voice_clips_get_one_note_after_their_unchanged_transcripts(monkey
 
 
 @pytest.mark.asyncio
+async def test_a_typed_reply_to_a_voice_note_is_not_called_spoken(monkeypatch):
+    """Telegram (and Discord) hand a typed reply the replied-to voice note as a clip: the note names
+    the quoted transcript, never the user's own typed message."""
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda *a, **k: GLOSSARY_CONFIG)
+    with patch("tools.transcription_tools.transcribe_audio",
+               return_value={"success": True, "transcript": "オーブスタック", "provider": "local"}):
+        text, _ = await _clip_runner()._enrich_message_with_transcription("確認します", ["/tmp/cache/audio/a.ogg"])
+    assert "確認します" in text and '"オーブスタック"' in text
+    assert "the quoted voice transcript above came from speech recognition" in text
+    assert "this user message was transcribed" not in text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("config, result", [
     ({}, {"success": True, "transcript": "hello", "provider": "local"}),        # unset glossary
     (GLOSSARY_CONFIG, {"success": False, "error": "boom"}),                     # nothing was transcribed
@@ -163,14 +230,13 @@ async def test_voice_clip_without_glossary_or_transcript_gets_no_note(monkeypatc
 
 def test_a_voice_message_with_its_clip_is_left_to_the_enrichment_note():
     """A voice message's clip gets the note when transcribed; the sidecar must not add a second."""
-    event = MessageEvent(text="", source=_source(), message_type=MessageType.VOICE,
+    event = MessageEvent(text="caption", source=_source(), message_type=MessageType.VOICE,
                          media_urls=["/tmp/cache/audio/a.ogg"], media_types=["audio/ogg"])
-    event.text = "caption"
     assert spoken_transcript_note(event, GLOSSARY_CONFIG) is None
 
 
 def test_glossary_entries_accept_a_string_a_list_or_nothing():
     note = misheard_note({"stt": {"glossary": {"Irodori TTS": ["いろどり", "彩り"], "macOS": "マックオエス",
-                                               "Haas": None, "  ": ["x"]}}})
+                                               "Haas": None, "  ": ["x"]}}}, "x")
     assert "Irodori TTS: いろどり, 彩り | macOS: マックオエス | Haas]" in note
     assert "\n" not in note

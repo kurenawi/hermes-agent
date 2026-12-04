@@ -11,7 +11,7 @@ from collections import OrderedDict
 from typing import Optional
 
 from gateway.run_common import _UNSET
-from gateway.voice_transcript_note import misheard_note
+from gateway.voice_transcript_note import CLIP_SUBJECT, misheard_note
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -202,8 +202,9 @@ class GatewayInboundTranscriptionMixin:
                 logger.error("Transcription error: %s", e)
                 enriched_parts.append(self._untranscribed_audio_note(path))
 
-        # Once per message, after the transcripts it qualifies; the transcripts stay as heard.
-        if successful_transcripts and (note := misheard_note(_load_gateway_config())):
+        # Once per message, after the transcripts it qualifies (which may be a replied-to voice note under
+        # typed text, so it names the transcript, never the message); the transcripts stay as heard.
+        if successful_transcripts and (note := misheard_note(_load_gateway_config(), CLIP_SUBJECT)):
             enriched_parts.append(note)
         if enriched_parts:
             user_text = self._prepend_media_prefix("\n\n".join(enriched_parts), user_text)
