@@ -7,6 +7,8 @@ discord.py's sender thread while children change on the asyncio loop, hence the 
 
 import logging
 import threading
+import time
+from collections import deque
 from typing import TYPE_CHECKING, List, Optional
 
 import discord
@@ -34,6 +36,10 @@ SAMPLES_PER_FRAME = SAMPLE_RATE * FRAME_LENGTH_MS // 1000   # 960
 FRAME_SIZE = SAMPLES_PER_FRAME * CHANNELS * SAMPLE_WIDTH    # 3840 bytes
 BYTES_PER_MS = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH // 1000  # 192
 SILENCE_FRAME = b"\x00" * FRAME_SIZE
+# Speech-frame record (speech_gap_at): a frame counts as audible above this int16 peak (~-60 dBFS),
+# and joins the previous span only when read within this many seconds of that span's end.
+SPEECH_PEAK_MIN = 32.0
+SPEECH_SPAN_JOIN_S = 0.010
 
 
 class MixerChild:
@@ -258,6 +264,10 @@ class VoiceMixer(discord.AudioSource):
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
         self._duck_release_left = 0
         self._closed = self._speech_active = False
+        # Monotonic [start, end) spans in which a speech child actually sent audible frames.
+        # Silence (lead padding, stream underrun, pauses) and late reads close a span, so a
+        # capture ending in a gap is never counted as "during playback" (speech_gap_at).
+        self._speech_spans: deque = deque(maxlen=512)
 
     def set_ambient(self, pcm: Optional[bytes], *, gain: Optional[float] = None) -> None:
         """Install (or clear, with ``pcm=None``) the looping ambient bed."""
@@ -324,6 +334,32 @@ class VoiceMixer(discord.AudioSource):
         self._speech_active = False
         self._duck_release_left = self._duck_release_frames
 
+    def _note_speech_frame_locked(self, t_out: float, peak: float) -> None:
+        """Record one 20 ms output frame of speech; *peak* is its max |sample| (int16 scale)."""
+        frame_s = FRAME_LENGTH_MS / 1000.0
+        if peak <= SPEECH_PEAK_MIN:
+            return
+        last = self._speech_spans[-1] if self._speech_spans else None
+        # Extend only when this frame directly follows the span's last frame. A silent frame in
+        # between (lead padding, underrun, pause) or a late read (the player waiting on a
+        # reconnect) moves t_out past the span's end, so the gap is never bridged.
+        if last is not None and t_out - last[1] <= SPEECH_SPAN_JOIN_S:
+            last[1] = t_out + frame_s
+        else:
+            self._speech_spans.append([t_out, t_out + frame_s])
+
+    def speech_gap_at(self, t: float) -> Optional[float]:
+        """0.0 if an audible speech frame was being sent at monotonic *t*; otherwise seconds since
+        the last one ended before *t*; None if no speech frame was sent before *t*."""
+        with self._lock:
+            last_end = None
+            for start, end in self._speech_spans:
+                if start <= t < end:
+                    return 0.0
+                if end <= t:
+                    last_end = end
+            return None if last_end is None else t - last_end
+
     def read(self) -> bytes:
         """One 20 ms mixed PCM frame (always FRAME_SIZE bytes) — never b"", which would stop
         discord.py's player; the mixer must run for the lifetime of the connection."""
@@ -344,6 +380,8 @@ class VoiceMixer(discord.AudioSource):
                 self._speech = still_live
                 if not self._speech and self._speech_active:
                     self._begin_duck_release_locked()
+            peak = float(np.max(np.abs(acc))) if acc is not None and acc.size else 0.0
+            self._note_speech_frame_locked(time.monotonic(), peak)
             # Ambient bed — ramp gain back up during duck-release.
             if self._ambient is not None:
                 if self._duck_release_left > 0 and not self._speech_active:

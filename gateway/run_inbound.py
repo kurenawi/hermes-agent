@@ -437,6 +437,12 @@ class GatewayInboundMixin(
             # armed for retry — don't cancel, don't treat as an unrelated follow-up.
             return _retain("invalid selection attempt")
         if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE:
+            if self._short_voice_must_not_interrupt(event):
+                # A 1-5 character voice transcript (speaker echo, ASR phantom) neither answers nor
+                # cancels the clarify; normal busy routing queues it (gateway/voice_short_gate.py).
+                logger.info("Gateway kept pending clarify for a short voice transcript (session=%s, id=%s)",
+                            _quick_key, _pending_clarify.clarify_id)
+                return None
             # Native-choice prompts reject unmatched prose so it continues through normal busy
             # routing. Release this clarify first: redirect() degrades to steer() while tools
             # execute, and that steer cannot drain until the clarify tool returns.
@@ -898,7 +904,9 @@ class GatewayInboundMixin(
         # in-flight delegate_task work (/stop reached its handler above — still an escape hatch).
         # Compression protection: an interrupt would start a new turn on the pre-rotation parent
         # while compression rotates the id away, forking orphaned siblings.
-        if self._agent_has_active_subagents(running_agent):
+        if self._short_voice_must_not_interrupt(event):
+            _demote = "because it is a short voice transcript"
+        elif self._agent_has_active_subagents(running_agent):
             _demote = "because the running agent has active subagents (#30170)"
         elif await self._session_has_compression_in_flight(_quick_key):
             _demote = "because context compression is in flight (#56391)"

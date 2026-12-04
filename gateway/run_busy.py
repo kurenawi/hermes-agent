@@ -743,6 +743,8 @@ class GatewayBusySessionMixin:
         )
         if demoted_for_compression:
             effective_mode = self._demote_interrupt(session_key, "context compression is in flight (#56391)")
+        if effective_mode == "interrupt" and self._short_voice_must_not_interrupt(event):
+            effective_mode = self._demote_interrupt(session_key, "it is a short voice transcript")
         steered = redirected = False
         agent_live = running_agent is not None and running_agent is not _AGENT_PENDING_SENTINEL
         plain_text = (
@@ -778,6 +780,16 @@ class GatewayBusySessionMixin:
             effective_mode=effective_mode, demoted_for_subagents=demoted_for_subagents,
             demoted_for_compression=demoted_for_compression, steered=steered, redirected=redirected,
         )
+
+    @staticmethod
+    def _short_voice_must_not_interrupt(event: MessageEvent) -> bool:
+        """A 1-5 character voice transcript (speaker echo, ASR phantom) queues instead of
+        cancelling the running turn, unless it is a stop phrase (gateway/voice_short_gate.py)."""
+        from gateway.voice_short_gate import demote_short_voice_interrupt, interrupt_phrases
+        if event.media_urls:  # a voice note is transcribed later; only live voice-channel text
+            return False
+        return demote_short_voice_interrupt(
+            event.text or "", event.message_type == MessageType.VOICE, True, interrupt_phrases())
 
     @staticmethod
     def _demote_interrupt(session_key: str, why: str) -> str:

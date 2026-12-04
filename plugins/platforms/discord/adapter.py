@@ -655,6 +655,18 @@ def _discord_ready_timeout_seconds() -> float:
     return 30.0
 
 
+class _Utterance(tuple):
+    """``(user_id, pcm)`` that also carries ``last_time``: the monotonic time of the utterance's
+    last packet (used to ask the capturing connection's mixer whether the bot was speaking)."""
+
+    last_time: float | None = None
+
+    def __new__(cls, user_id: int, pcm: bytes, last_time: float | None = None):
+        self = super().__new__(cls, (user_id, pcm))
+        self.last_time = last_time
+        return self
+
+
 class VoiceReceiver:
     """Captures voice audio from a Discord voice channel: hooks the VoiceClient socket, decrypts
     RTP (NaCl + DAVE E2EE), decodes Opus per user; a polling loop delivers utterances on silence."""
@@ -701,6 +713,9 @@ class VoiceReceiver:
         self._last_packet_time: dict[int, float] = {}
         # SSRC -> (pcm, user_id, last_packet_time) of a short utterance held for joining
         self._held: dict[int, tuple[bytes, int, float]] = {}
+        # The VoiceMixer of the connection this receiver captures for (set by join); playback
+        # overlap is asked of THIS mixer, never of whatever mixer the guild has later.
+        self.mixer: Any = None
         # Opus decoder per SSRC (each user needs own decoder state)
         self._decoders: dict[int, object] = {}
         # Pause flag: don't capture while bot is playing TTS
@@ -1120,7 +1135,7 @@ class VoiceReceiver:
                             self._held[ssrc] = (pcm, user_id, last_time)
                             logger.info("Voice: holding short utterance ssrc=%d (%.2fs)", ssrc, pcm_duration)
                         else:
-                            completed.append((user_id, pcm))
+                            completed.append(_Utterance(user_id, pcm, last_time))
                     self._buffers[ssrc] = bytearray()
                     self._last_packet_time.pop(ssrc, None)
                 elif silence_duration >= self.SILENCE_THRESHOLD * 2:
@@ -1136,7 +1151,7 @@ class VoiceReceiver:
                     continue
                 del self._held[ssrc]
                 logger.info("Voice: releasing held utterance ssrc=%d (%.2fs)", ssrc, self._pcm_seconds(pcm))
-                completed.append((user_id, pcm))
+                completed.append(_Utterance(user_id, pcm, held_last))
         return completed
 
     def _pcm_seconds(self, pcm: bytes) -> float:
@@ -1167,12 +1182,13 @@ class VoiceReceiver:
                     if not user_id:
                         user_id = self._infer_user_for_ssrc(ssrc)
                     if user_id:
-                        completed.append((user_id, self._join_held(ssrc, bytes(buf))))
+                        completed.append(_Utterance(user_id, self._join_held(ssrc, bytes(buf)),
+                                                    self._last_packet_time.get(ssrc)))
                 self._buffers.pop(ssrc, None)
                 self._last_packet_time.pop(ssrc, None)
             # Held short utterances with no follow-up go out on their own.
-            for ssrc, (pcm, user_id, _held_last) in list(self._held.items()):
-                completed.append((user_id, pcm))
+            for ssrc, (pcm, user_id, held_last) in list(self._held.items()):
+                completed.append(_Utterance(user_id, pcm, held_last))
             self._held.clear()
         return completed
 
@@ -3855,6 +3871,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     await self._install_voice_mixer(guild_id, vc)
                 except Exception as e:
                     logger.warning("Voice mixer failed to start: %s", e)
+            # Tie this connection's receiver to this connection's mixer (playback-overlap probe).
+            new_receiver = self._voice_receivers.get(guild_id)
+            if new_receiver is not None and getattr(new_receiver, "_vc", None) is vc:
+                new_receiver.mixer = self._voice_mixers.get(guild_id)
             return True
 
     async def leave_voice_channel(self, guild_id: int) -> None:
@@ -3870,9 +3890,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 listen_task.cancel()
             guild = self._client.get_guild(guild_id) if self._client is not None else None
             captured_for = self._voice_text_channels.get(guild_id)
-            for user_id, pcm_data in pending_inputs:
+            for utterance in pending_inputs:
+                user_id, pcm_data = utterance
                 if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
-                    await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+                    await self._process_voice_input(guild_id, user_id, pcm_data, captured_for,
+                                                    playback_gap=self._playback_gap(receiver, utterance))
             # Release this guild's streaming reply: flag the handle aborted so its consumer stops
             # synthesising, and drop it (and its buffered PCM) before the mixer goes away. Every
             # turn ticketed so far is now stale here, including one still awaiting its first PCM.
@@ -4082,18 +4104,60 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 captured_for = self._voice_text_channels.get(guild_id)
                 # Pass guild so role checks stay guild-scoped.
                 _vc_guild = self._client.get_guild(guild_id) if self._client is not None else None
-                for user_id, pcm_data in completed:
+                for utterance in completed:
+                    user_id, pcm_data = utterance
                     if not self._is_allowed_user(str(user_id), guild=_vc_guild, is_dm=False):
                         continue
                     # User speech is activity too; keeps active listeners connected.
                     self._reset_voice_timeout(guild_id)
-                    await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+                    await self._process_voice_input(guild_id, user_id, pcm_data, captured_for,
+                                                    playback_gap=self._playback_gap(receiver, utterance))
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
 
-    async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes, captured_for: int | None):
+    @staticmethod
+    def _playback_gap(receiver, utterance) -> Optional[float]:
+        """Seconds between the bot's last audible speech frame and the utterance's last packet,
+        asked of the capturing receiver's own mixer (0.0 = speaking then); None when unknown."""
+        mixer = getattr(receiver, "mixer", None)
+        last_time = getattr(utterance, "last_time", None)
+        if mixer is None or last_time is None or not hasattr(mixer, "speech_gap_at"):
+            return None
+        try:
+            return mixer.speech_gap_at(last_time)
+        except Exception:
+            return None
+
+    def _voice_gate_probe(self, wav_path: str, transcript: str, playback_gap: Optional[float]) -> None:
+        """Phase 0 of the playback-echo gate (measurement only, 2026-12-05): log what the gate
+        would decide and keep each candidate's audio + transcript for pacy's said / not-said label."""
+        from plugins.platforms.discord import voice_short_gate as vg
+        candidate = vg.drop_during_playback(transcript, vg.playing(playback_gap))
+        probe_id = os.path.splitext(os.path.basename(wav_path))[0]
+        gap_txt = "none" if playback_gap is None else f"{playback_gap:.3f}"
+        logger.info("Voice gate probe: id=%s norm_chars=%d playback_gap=%s gap_max=%.3f max_chars=%d candidate=%s",
+                    probe_id, len(vg.norm(transcript)), gap_txt, vg.PLAYBACK_GAP_MAX, vg.GATE_A_MAX_CHARS,
+                    candidate)
+        if not candidate:
+            return
+        try:
+            import shutil
+            from hermes_constants import get_hermes_home
+            out_dir = os.path.join(str(get_hermes_home()), "cache", "voice-gate-candidates")
+            os.makedirs(out_dir, exist_ok=True)
+            shutil.copyfile(wav_path, os.path.join(out_dir, probe_id + ".wav"))
+            with open(os.path.join(out_dir, probe_id + ".json"), "w", encoding="utf-8") as f:
+                json.dump({"id": probe_id, "time": dt.datetime.now().isoformat(timespec="seconds"),
+                           "transcript": transcript, "norm_chars": len(vg.norm(transcript)),
+                           "playback_gap": playback_gap, "gap_max": vg.PLAYBACK_GAP_MAX,
+                           "max_chars": vg.GATE_A_MAX_CHARS}, f, ensure_ascii=False)
+        except Exception as e:  # measurement must never cost the utterance
+            logger.warning("Voice gate probe could not keep candidate %s: %s", probe_id, e)
+
+    async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes, captured_for: int | None,
+                                   playback_gap: Optional[float] = None):
         """Convert PCM -> WAV -> STT -> callback; dropped if the binding moved off *captured_for* during STT."""
         from tools.voice_mode_transcript import is_whisper_hallucination
         tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
@@ -4108,6 +4172,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             transcript = result.get("transcript", "").strip()
             if not transcript or is_whisper_hallucination(transcript):
                 return
+            with suppress(Exception):
+                self._voice_gate_probe(wav_path, transcript, playback_gap)
             logger.info("Voice input from user %d (%d chars)", user_id, len(transcript))
             if getattr(self, "_voice_text_channels", {}).get(guild_id) != captured_for:
                 logger.info("Dropping voice input from user %d: binding moved during transcription", user_id)
