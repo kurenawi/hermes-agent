@@ -3869,12 +3869,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if getattr(self, "_voice_fx_cfg", {}).get("enabled"):
                 try:
                     await self._install_voice_mixer(guild_id, vc)
+                    # Tie this connection's receiver to the mixer this join just installed
+                    # (playback-overlap probe); a failed install leaves it None, never a stale one.
+                    new_receiver = self._voice_receivers.get(guild_id)
+                    if new_receiver is not None and getattr(new_receiver, "_vc", None) is vc:
+                        new_receiver.mixer = self._voice_mixers.get(guild_id)
                 except Exception as e:
                     logger.warning("Voice mixer failed to start: %s", e)
-            # Tie this connection's receiver to this connection's mixer (playback-overlap probe).
-            new_receiver = self._voice_receivers.get(guild_id)
-            if new_receiver is not None and getattr(new_receiver, "_vc", None) is vc:
-                new_receiver.mixer = self._voice_mixers.get(guild_id)
             return True
 
     async def leave_voice_channel(self, guild_id: int) -> None:
@@ -4134,7 +4135,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """Phase 0 of the playback-echo gate (measurement only, 2026-12-05): log what the gate
         would decide and keep each candidate's audio + transcript for pacy's said / not-said label."""
         from plugins.platforms.discord import voice_short_gate as vg
-        candidate = vg.drop_during_playback(transcript, vg.playing(playback_gap))
+        candidate = vg.drop_during_playback(transcript, vg.playing(playback_gap), vg.interrupt_phrases())
         probe_id = os.path.splitext(os.path.basename(wav_path))[0]
         gap_txt = "none" if playback_gap is None else f"{playback_gap:.3f}"
         logger.info("Voice gate probe: id=%s norm_chars=%d playback_gap=%s gap_max=%.3f max_chars=%d candidate=%s",

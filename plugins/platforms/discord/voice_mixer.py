@@ -36,10 +36,10 @@ SAMPLES_PER_FRAME = SAMPLE_RATE * FRAME_LENGTH_MS // 1000   # 960
 FRAME_SIZE = SAMPLES_PER_FRAME * CHANNELS * SAMPLE_WIDTH    # 3840 bytes
 BYTES_PER_MS = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH // 1000  # 192
 SILENCE_FRAME = b"\x00" * FRAME_SIZE
-# Speech-frame record (speech_gap_at): a frame counts as audible above this int16 peak (~-60 dBFS),
-# and joins the previous span only when read within this many seconds of that span's end.
+# Speech-frame record (speech_gap_at): a frame counts as audible above this int16 peak (~-60 dBFS).
 SPEECH_PEAK_MIN = 32.0
-SPEECH_SPAN_JOIN_S = 0.010
+# Spans kept per mixer (one per 20 ms frame at worst: reads are never bridged) ~= 160 s of speech.
+SPEECH_SPANS_MAX = 8192
 
 
 class MixerChild:
@@ -267,7 +267,7 @@ class VoiceMixer(discord.AudioSource):
         # Monotonic [start, end) spans in which a speech child actually sent audible frames.
         # Silence (lead padding, stream underrun, pauses) and late reads close a span, so a
         # capture ending in a gap is never counted as "during playback" (speech_gap_at).
-        self._speech_spans: deque = deque(maxlen=512)
+        self._speech_spans: deque = deque(maxlen=SPEECH_SPANS_MAX)
 
     def set_ambient(self, pcm: Optional[bytes], *, gain: Optional[float] = None) -> None:
         """Install (or clear, with ``pcm=None``) the looping ambient bed."""
@@ -340,11 +340,10 @@ class VoiceMixer(discord.AudioSource):
         if peak <= SPEECH_PEAK_MIN:
             return
         last = self._speech_spans[-1] if self._speech_spans else None
-        # Extend only when this frame directly follows the span's last frame. A silent frame in
-        # between (lead padding, underrun, pause) or a late read (the player waiting on a
-        # reconnect) moves t_out past the span's end, so the gap is never bridged.
-        if last is not None and t_out - last[1] <= SPEECH_SPAN_JOIN_S:
-            last[1] = t_out + frame_s
+        # Merge only frames that overlap or touch: any time between two reads (a silent frame,
+        # lead padding, underrun, a late read) stays a gap, however short.
+        if last is not None and t_out <= last[1]:
+            last[1] = max(last[1], t_out + frame_s)
         else:
             self._speech_spans.append([t_out, t_out + frame_s])
 
@@ -358,7 +357,9 @@ class VoiceMixer(discord.AudioSource):
                     return 0.0
                 if end <= t:
                     last_end = end
-            return None if last_end is None else t - last_end
+            if last_end is None:
+                return None
+            return max(t - last_end, 1e-9)  # the span end is exclusive: never 0.0 outside a frame
 
     def read(self) -> bytes:
         """One 20 ms mixed PCM frame (always FRAME_SIZE bytes) — never b"", which would stop

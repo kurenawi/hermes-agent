@@ -404,6 +404,10 @@ class GatewayInboundMixin(
         # they can retry; on timeout the agent unblocks with an empty response.
         if not _raw_clarify_reply or _raw_clarify_reply.startswith("/"):
             return None
+        if (_pending_clarify.choices and self._short_voice_must_not_interrupt(event)
+                and _raw_clarify_reply.strip().lower() == _clarify_mod.SKIP_WORD):
+            # A short voice transcript never skips a choice clarify (ASR phantom); busy routing queues it.
+            return None
         # Settle only the clarify the sender was checked against: transcription awaits, and the
         # session may hold another member's question by now. If ours is gone, this is a message.
         _text_outcome = _clarify_mod.attempt_text_response(_pending_clarify.clarify_id, _raw_clarify_reply)
@@ -882,7 +886,11 @@ class GatewayInboundMixin(
                 self._release_running_agent_state(_quick_key)
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
                 return EphemeralReply(t("gateway.stop.force_stopped_pending"))
-            self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
+            if self._short_voice_must_not_interrupt(event):
+                # FIFO: a short voice transcript (ASR phantom) never overwrites a queued request.
+                self._queue_or_replace_pending_event(_quick_key, event)
+            else:
+                self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return pending_setup_busy_notice(self, _quick_key, source)
         if self._draining:
             queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)

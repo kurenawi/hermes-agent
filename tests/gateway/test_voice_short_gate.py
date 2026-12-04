@@ -161,6 +161,41 @@ async def test_choice_clarify_is_not_cancelled_by_a_short_voice_transcript(tmp_p
         cg.clear_session(key)
 
 
+@pytest.mark.asyncio
+async def test_short_voice_skip_does_not_skip_a_choice_clarify(tmp_path, monkeypatch):
+    from tools import clarify_gateway as cg
+    runner, source, key = _runner(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_refused_clarify", lambda event, cid: None)
+    cg.register("clar-vg-2", key, "A or B?", ["A", "B"], authority={})
+    try:
+        assert await runner._hm_clarify_reply(_voice(source, "skip"), source, key) is None
+        assert cg.get_pending("clar-vg-2") is not None, "a short voice 'skip' settled the clarify"
+    finally:
+        cg.clear_session(key)
+
+
+class _Slot:
+    def __init__(self):
+        self._pending_messages = {}
+
+
+@pytest.mark.asyncio
+async def test_short_voice_during_agent_setup_never_overwrites_a_queued_request(tmp_path, monkeypatch):
+    """review c1: while the agent is still being set up, follow-ups share one pending slot."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    runner, source, key = _runner(tmp_path, monkeypatch)
+    adapter = _Slot()
+    monkeypatch.setattr(runner, "_delivery_adapter_for", lambda _source: adapter)
+    monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda _source: "interrupt")
+    monkeypatch.setattr("gateway.run_inbound.pending_setup_busy_notice", lambda *a, **k: None)
+    state = runner._session_state(key)
+    state.turn.agent = _AGENT_PENDING_SENTINEL
+    for i, text in enumerate([REAL_INTERRUPT, "ぺろ", "ですね"]):
+        await runner._hm_handle_running_session_message(_voice(source, text, f"v{i}"), source, key)
+    queued = [adapter._pending_messages[key].text, *[e.text for e in state.conversation.queued_events]]
+    assert queued == [REAL_INTERRUPT, "ぺろ", "ですね"], queued
+
+
 CHAT = "15551234567@s.whatsapp.net"
 
 

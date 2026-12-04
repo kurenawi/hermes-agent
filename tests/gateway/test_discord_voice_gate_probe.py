@@ -77,10 +77,21 @@ def test_late_read_without_a_silence_frame_is_not_playback(monkeypatch):
     assert mixer.speech_gap_at(100.050) == pytest.approx(0.03, abs=1e-6)
 
 
-def test_back_to_back_frames_form_one_span(monkeypatch):
-    mixer = _mixer_reading(monkeypatch, [(100.0, 8000), (100.02, 8000), (100.04, 8000)])
-    assert mixer.speech_gap_at(100.035) == 0.0
-    assert len(mixer._speech_spans) == 1
+def test_read_delayed_by_5ms_is_not_bridged(monkeypatch):
+    # review c1 counterexample: the 5 ms between a frame's end and the next read is not playback
+    mixer = _mixer_reading(monkeypatch, [(100.0, 8000), (100.025, 8000)])
+    assert mixer.speech_gap_at(100.023) == pytest.approx(0.003, abs=1e-6)
+
+
+def test_frame_end_is_exclusive(monkeypatch):
+    mixer = _mixer_reading(monkeypatch, [(100.0, 8000)])
+    assert mixer.speech_gap_at(100.0 + 0.020) > 0.0
+
+
+def test_overlapping_frames_form_one_span(monkeypatch):
+    mixer = _mixer_reading(monkeypatch, [(100.0, 8000), (100.01, 8000), (100.035, 8000)])
+    assert mixer.speech_gap_at(100.025) == 0.0 and mixer.speech_gap_at(100.032) > 0.0
+    assert len(mixer._speech_spans) == 2
 
 
 def test_lead_silence_and_underrun_only_is_unknown(monkeypatch):
@@ -208,12 +219,38 @@ async def test_leave_flush_is_measured_with_the_capturing_mixer():
     assert seen == [0.0] and mixer.asked == [100.0]
 
 
-def test_join_binds_the_new_receiver_to_the_new_mixer():
-    """join_voice_channel sets receiver.mixer after installing the mixer for the same vc."""
-    import inspect
-    src = inspect.getsource(DiscordAdapter.join_voice_channel)
-    assert "new_receiver.mixer = self._voice_mixers.get(guild_id)" in src
-    assert src.index("_install_voice_mixer") < src.index("new_receiver.mixer")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("install_fails", [False, True])
+async def test_rejoin_binds_only_the_mixer_this_join_installed(monkeypatch, install_fails):
+    """review c1: a rejoin whose mixer install fails must not borrow the previous connection's mixer."""
+    from plugins.platforms.discord import adapter as mod
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fake"))
+    adapter._client = MagicMock()
+    adapter._voice_fx_cfg = {"enabled": True}
+    adapter._reset_voice_timeout = MagicMock()
+    adapter._voice_listen_loop = AsyncMock()
+    adapter._bind_voice_text_channel = MagicMock()
+    old_vc, old_mixer = SimpleNamespace(is_connected=lambda: False), _FakeMixer(0.0)
+    adapter._voice_clients[_GUILD], adapter._voice_mixers[_GUILD] = old_vc, old_mixer
+    new_vc, new_mixer = MagicMock(), _FakeMixer(0.5)
+    receiver = SimpleNamespace(_vc=new_vc, mixer=None, start=MagicMock())
+    channel = SimpleNamespace(guild=SimpleNamespace(id=_GUILD), connect=AsyncMock(return_value=new_vc))
+
+    async def install(guild_id, vc):
+        if install_fails:
+            raise RuntimeError("fake")
+        adapter._voice_mixers[guild_id] = new_mixer
+
+    class _FakeReceiverClass:
+        SILENCE_THRESHOLD = VoiceReceiver.SILENCE_THRESHOLD
+
+        def __new__(cls, *a, **k):
+            return receiver
+
+    monkeypatch.setattr(mod, "VoiceReceiver", _FakeReceiverClass)
+    monkeypatch.setattr(adapter, "_install_voice_mixer", install)
+    assert await adapter.join_voice_channel(channel)
+    assert receiver.mixer is (None if install_fails else new_mixer)
 
 
 # --- the probe: log line, kept candidates, unchanged existing line ---------------------------
@@ -227,6 +264,28 @@ async def _process(adapter, transcript, gap, caplog):
          caplog.at_level(logging.INFO, logger="plugins.platforms.discord.adapter"):
         await adapter._process_voice_input(_GUILD, _USER, b"\x01" * 100, 700, playback_gap=gap)
     return adapter._voice_input_callback.await_count
+
+
+def test_plugin_reads_stop_phrases_like_the_tools_loader(monkeypatch):
+    import hermes_cli.config as hc
+    from plugins.platforms.discord import voice_short_gate as vg
+    from tools.voice_mode_transcript import _load_voice_stop_phrases
+    for cfg in ({}, {"voice": {"stop_phrases": ["切って", " Bye "]}}, {"voice": {"stop_phrases": "やめ"}},
+                {"voice": {"stop_phrases": []}}, {"voice": {"stop_phrases": {"x": 1}}}, {"voice": "bad"},
+                {"voice": {"stop_phrases": ["ok", 3, None, ""]}}):
+        monkeypatch.setattr(hc, "load_config", lambda cfg=cfg: cfg)
+        assert vg.configured_stop_phrases() == tuple(_load_voice_stop_phrases()), cfg
+
+
+@pytest.mark.asyncio
+async def test_probe_excludes_a_configured_stop_phrase(tmp_path, monkeypatch, caplog):
+    import hermes_cli.config as hc
+    monkeypatch.setattr(hc, "load_config", lambda: {"voice": {"stop_phrases": ["切って"]}})
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = _adapter_with(_receiver())
+    await _process(adapter, "切って", 0.0, caplog)
+    probes = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Voice gate probe:")]
+    assert probes and probes[0].endswith("candidate=False"), probes
 
 
 @pytest.mark.asyncio

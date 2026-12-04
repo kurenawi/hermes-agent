@@ -40,6 +40,28 @@ def is_stop(text: str, stop_phrases: tuple[str, ...]) -> bool:
     return norm(text) in {norm(p) for p in stop_phrases}
 
 
+def configured_stop_phrases() -> tuple[str, ...]:
+    """``voice.stop_phrases`` from config, parsed like tools.voice_mode_transcript
+    ._load_voice_stop_phrases (default ("stop",); [] disables; malformed -> default)."""
+    default = ("stop",)
+    try:
+        from hermes_cli.config import load_config
+        voice_cfg = load_config().get("voice", {})
+        raw = voice_cfg.get("stop_phrases", default) if isinstance(voice_cfg, dict) else default
+    except Exception:
+        return default
+    if isinstance(raw, str):
+        raw = [raw]
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(p).strip().lower() for p in raw
+                     if isinstance(p, (str, int, float)) and str(p).strip())
+    return default
+
+
+def interrupt_phrases() -> tuple[str, ...]:
+    return INTERRUPT_PHRASES + configured_stop_phrases()
+
+
 def playing(playback_gap: Optional[float], gap_max: float = PLAYBACK_GAP_MAX) -> Optional[bool]:
     """None (no playback record for the capturing connection) stays None."""
     return None if playback_gap is None else playback_gap <= gap_max
